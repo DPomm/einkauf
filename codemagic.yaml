@@ -1,0 +1,36 @@
+# Bauanleitung für Codemagic (Ausweichweg, falls GitHub keinen Mac zuteilt).
+# Ergebnis: unsignierte Einkauf.ipa, die SideStore auf dem iPhone signiert.
+workflows:
+  einkauf:
+    name: Einkauf-App bauen
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: XcodeGen installieren und Projekt erzeugen
+        script: |
+          brew install xcodegen
+          xcodegen generate
+      - name: App bauen (unsigniert)
+        script: |
+          set -o pipefail
+          xcodebuild \
+            -project Einkauf.xcodeproj \
+            -scheme Einkauf \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | grep -E "error:|BUILD" || true
+          test -d build/Build/Products/Release-iphoneos/Einkauf.app
+      - name: IPA packen
+        script: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Einkauf.app Payload/
+          zip -qry Einkauf.ipa Payload
+          ls -lh Einkauf.ipa
+    artifacts:
+      - Einkauf.ipa
+      - build.log
