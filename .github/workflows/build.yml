@@ -10,12 +10,8 @@ permissions:
 
 jobs:
   build:
-    # Mehrere Mac-Typen gleichzeitig anfragen; es reicht, wenn einer zugeteilt wird.
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-14, macos-15, macos-15-intel, macos-26]
-    runs-on: ${{ matrix.runner }}
+    # Intel-Mac: wurde am 12.12.2026 als einziger zugeteilt.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +47,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log-${{ matrix.runner }}
+          name: build-log
           path: build.log
 
       - name: Release veröffentlichen
