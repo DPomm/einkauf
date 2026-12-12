@@ -1,0 +1,11 @@
+name: Test Linux-Runner
+on:
+  push:
+    paths: [".github/workflows/test.yml"]
+  workflow_dispatch: {}
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "Linux-Runner laeuft"
