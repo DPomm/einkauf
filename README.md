@@ -1,0 +1,44 @@
+# Einkauf
+
+Eigene iPhone-App für die Erinnerungen-Liste **„Einkäufe“**:
+
+- **Einkaufsmodus:** große Zeilen zum Abhaken, nach Bereichen im Laden sortiert, Bildschirm bleibt an.
+- **Live-Aktivität:** Sperrbildschirm und Dynamic Island zeigen die nächsten Artikel; ein Tipp hakt sie direkt ab.
+- Alles wird in Erinnerungen gespeichert. Claude trägt weiter dort ein, die App zeigt es nur an.
+
+Die App braucht iOS 17 oder neuer.
+
+## 1. Code zu GitHub
+
+1. Bei github.com ein neues Repository anlegen, z. B. `einkauf`. **Öffentlich** ist am einfachsten, weil du die App dann ohne Anmeldung aufs iPhone laden kannst. Im Code steht nichts Persönliches.
+2. Den Inhalt dieses Ordners hochladen. Wichtig ist auch der versteckte Ordner `.github`, denn darin liegt die Bauanleitung.
+3. Unter **Actions** startet der Build automatisch und dauert etwa 5–10 Minuten.
+4. Ist er grün, liegt unter **Releases** die Datei `Einkauf.ipa`.
+
+Ist der Build rot, schick Claude die Fehlermeldung oder die Datei `build-log` aus dem Lauf.
+
+## 2. SideStore einrichten (einmalig)
+
+1. Für das Signieren eine **zweite Apple-ID** anlegen, nicht deine Haupt-ID.
+2. SideStore nach der offiziellen Anleitung auf sidestore.io installieren. Das geht von Windows aus, einmal mit Kabel.
+3. Auf dem iPhone unter **Einstellungen → Datenschutz & Sicherheit** den **Entwicklermodus** einschalten.
+
+## 3. App installieren
+
+1. Auf dem iPhone in Safari `https://github.com/<DEIN-NAME>/einkauf/releases/latest/download/Einkauf.ipa` öffnen und in **Dateien** speichern.
+2. SideStore öffnen, unter **Meine Apps** auf **+** tippen und die IPA wählen.
+3. „Einkauf“ öffnen und den **Vollzugriff auf Erinnerungen** erlauben.
+4. Falls nötig: **Einstellungen → Einkauf → Live-Aktivitäten** einschalten.
+
+SideStore frischt die Signatur selbst auf. Öffne SideStore trotzdem ab und zu, damit die 7 Tage nicht ablaufen.
+
+## Updates
+
+Neuer Code auf GitHub → neuer Build → neue IPA. In SideStore die IPA wie oben erneut installieren. Deine Daten bleiben erhalten, weil sie in Erinnerungen liegen.
+
+## Gut zu wissen
+
+- Die App sucht die Liste über ihren Namen. Wenn du sie umbenennst, `listName` in `App/ReminderStore.swift` anpassen.
+- Die Sortierung nach Bereichen läuft über Stichwörter in `App/Category.swift`. Landet etwas falsch, dort ein Stichwort ergänzen.
+- Fügt jemand während des Einkaufs etwas zur Liste hinzu, erscheint es in der Live-Aktivität erst, wenn du einen Artikel abhakst oder die App öffnest.
+- Live-Aktivitäten laufen laut iOS höchstens etwa 8 Stunden, das reicht für einen Einkauf.
