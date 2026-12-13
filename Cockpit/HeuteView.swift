@@ -2,12 +2,13 @@ import SwiftUI
 import UIKit
 
 /// Seite „Heute“ nach dem Entwurf: Datum, Termine von heute, Einkauf-Kachel.
-/// Fällig, Rückmeldungen von Claude und Inbox kommen mit späteren Builds.
+/// Fällig kommt aus Todoist (Build 12). Rückmeldungen von Claude und Inbox kommen später.
 struct HeuteView: View {
     @ObservedObject var calendar: CalendarModel
+    @ObservedObject var todoist: TodoistModel
     @EnvironmentObject private var controller: ShoppingController
     @EnvironmentObject private var router: TabRouter
-    @State private var choosingCalendars = false
+    @State private var showingSettings = false
 
     private static let dateFormat: DateFormatter = {
         let formatter = DateFormatter()
@@ -28,21 +29,20 @@ struct HeuteView: View {
                             .font(.system(size: 30, weight: .heavy))
                     }
                     Spacer()
-                    if calendar.access == .granted {
-                        Button { choosingCalendars = true } label: {
-                            Image(systemName: "gearshape")
-                                .font(.system(size: 20, weight: .semibold))
-                                .foregroundStyle(Theme.muted)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Kalender auswählen")
+                    Button { showingSettings = true } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Einstellungen")
                 }
                 .padding(.top, 8)
 
                 termine
+                FaelligCard(todoist: todoist, today: Calendar.current.startOfDay(for: calendar.day)) { showingSettings = true }
                 einkaufKachel
             }
             .padding(.horizontal, 16)
@@ -52,9 +52,10 @@ struct HeuteView: View {
         .refreshable {
             await controller.reload()
             await calendar.reload()
+            await todoist.reload()
         }
-        .sheet(isPresented: $choosingCalendars) {
-            CalendarPickerView(calendar: calendar)
+        .sheet(isPresented: $showingSettings) {
+            SettingsView(calendar: calendar, todoist: todoist)
         }
     }
 
@@ -65,7 +66,7 @@ struct HeuteView: View {
             CardLabel(text: calendar.events.isEmpty ? "Termine" : "Termine · \(calendar.events.count)")
             switch calendar.access {
             case .denied:
-                Text("Kein Zugriff auf den Kalender. Einstellungen → Einkauf → Kalender → Vollzugriff.")
+                Text("Kein Zugriff auf den Kalender. Einstellungen → Cockpit → Kalender → Vollzugriff.")
                     .font(.system(size: 15))
                     .foregroundStyle(Theme.muted)
                     .padding(.top, 8)
@@ -168,9 +169,9 @@ struct EventRow: View {
 }
 
 /// Auswahl, welche Kalender auf „Heute“ erscheinen. Gilt nur auf diesem iPhone.
-struct CalendarPickerView: View {
+/// Steht in den Einstellungen hinter dem Zahnrad.
+struct CalendarChoicesList: View {
     @ObservedObject var calendar: CalendarModel
-    @Environment(\.dismiss) private var dismiss
 
     private var accounts: [String] {
         var seen = Set<String>()
@@ -178,42 +179,32 @@ struct CalendarPickerView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Button("Alle einschalten") { calendar.selectAll(true) }
-                    Button("Alle ausschalten") { calendar.selectAll(false) }
-                } footer: {
-                    Text("Nur eingeschaltete Kalender erscheinen auf „Heute“. Die Auswahl gilt nur auf diesem iPhone.")
-                }
-                ForEach(accounts, id: \.self) { account in
-                    Section(account) {
-                        ForEach(calendar.choices.filter { $0.account == account }) { choice in
-                            Toggle(isOn: Binding(
-                                get: { calendar.isSelected(choice.id) },
-                                set: { calendar.setSelected($0, id: choice.id) }
-                            )) {
-                                HStack(spacing: 10) {
-                                    Circle().fill(choice.color).frame(width: 10, height: 10)
-                                    Text(choice.title)
-                                        .foregroundStyle(Theme.ink)
-                                }
+        List {
+            Section {
+                Button("Alle einschalten") { calendar.selectAll(true) }
+                Button("Alle ausschalten") { calendar.selectAll(false) }
+            } footer: {
+                Text("Nur eingeschaltete Kalender erscheinen auf „Heute“. Die Auswahl gilt nur auf diesem iPhone.")
+            }
+            ForEach(accounts, id: \.self) { account in
+                Section(account) {
+                    ForEach(calendar.choices.filter { $0.account == account }) { choice in
+                        Toggle(isOn: Binding(
+                            get: { calendar.isSelected(choice.id) },
+                            set: { calendar.setSelected($0, id: choice.id) }
+                        )) {
+                            HStack(spacing: 10) {
+                                Circle().fill(choice.color).frame(width: 10, height: 10)
+                                Text(choice.title)
+                                    .foregroundStyle(Theme.ink)
                             }
-                            .tint(Theme.green)
                         }
+                        .tint(Theme.green)
                     }
                 }
             }
-            .navigationTitle("Kalender")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Fertig") { dismiss() }
-                        .fontWeight(.bold)
-                }
-            }
         }
-        .tint(Theme.ink)
-        .preferredColorScheme(.light)
+        .navigationTitle("Kalender")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

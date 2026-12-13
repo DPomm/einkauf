@@ -22,13 +22,14 @@ struct RootView: View {
     @EnvironmentObject private var router: TabRouter
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var calendar = CalendarModel()
+    @StateObject private var todoist = TodoistModel()
     @State private var keyboardShown = false
 
     var body: some View {
         Group {
             switch router.tab {
             case .heute, .dateien:
-                HeuteView(calendar: calendar)
+                HeuteView(calendar: calendar, todoist: todoist)
             case .projekte:
                 ProjekteView()
             case .einkauf:
@@ -50,6 +51,7 @@ struct RootView: View {
             // Erst Erinnerungen, dann Kalender: so kommen die beiden Erlaubnis-Fragen nacheinander.
             await controller.setup()
             await calendar.setup()
+            await todoist.reload()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await reloadAll() } }
@@ -71,6 +73,7 @@ struct RootView: View {
     private func reloadAll() async {
         await controller.reload()
         await calendar.reload()
+        await todoist.reload()
     }
 }
 
