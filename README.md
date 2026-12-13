@@ -3,6 +3,7 @@
 Eigene iPhone-App für die Laden-Listen in Erinnerungen: **Globus, Rewe, Dienst, Drogerie** (eine Liste je Laden):
 
 - **Hinzufügen:** Plus-Knopf unten, Artikel plus optionale Menge (nur Zahl). In Erinnerungen steht dann „10 × Erbsen“. Mehrere auf einmal mit Komma: „Brot, 10 Erbsen“.
+- **Am Laden:** Mitteilung, wenn auf der Liste etwas offen ist (Globus sofort, Rewe/Rossmann nach 3 Minuten; Mo–Sa 6–22 Uhr). Ein Tipp startet den Einkauf. Beim Wegfahren endet die Live-Aktivität von selbst. Filialen in `App/StoreLocations.swift`.
 - **Laden-Wahl:** oben zwischen den Listen umschalten. Während ein Einkauf läuft, bleibt der Laden fest.
 
 - **Einkaufsmodus:** große Zeilen zum Abhaken, nach Bereichen im Laden sortiert, Bildschirm bleibt an.

@@ -150,6 +150,20 @@ final class ShoppingController: ObservableObject {
         return problem
     }
 
+    /// Von der Mitteilung am Laden: Laden wählen und Einkauf sofort starten.
+    func startShopping(at shop: String) async {
+        if shopping, shop != selectedShop { await stopShopping() }
+        if shop != selectedShop {
+            selectedShop = shop
+            UserDefaults.standard.set(shop, forKey: "selectedShop")
+        }
+        if !LiveActivityManager.isRunning {
+            await startShopping()
+        } else {
+            await reload()
+        }
+    }
+
     func stopShopping() async {
         await LiveActivityManager.end()
         shopping = false

@@ -30,8 +30,10 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         NSSupportsLiveActivities: true
-        NSRemindersFullAccessUsageDescription: Die App liest und hakt die Artikel deiner Liste „Einkäufe“ ab.
-        NSRemindersUsageDescription: Die App liest und hakt die Artikel deiner Liste „Einkäufe“ ab.
+        NSRemindersFullAccessUsageDescription: Die App liest und hakt die Artikel deiner Laden-Listen ab.
+        NSRemindersUsageDescription: Die App liest und hakt die Artikel deiner Laden-Listen ab.
+        NSLocationWhenInUseUsageDescription: Die App erkennt deine Stammläden und erinnert dich dort an die Einkaufsliste.
+        NSLocationAlwaysAndWhenInUseUsageDescription: Damit die App dich auch bei geschlossener App am Laden an die Einkaufsliste erinnern kann, bitte „Immer“ erlauben.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: de.einkaufsliste.einkauf
