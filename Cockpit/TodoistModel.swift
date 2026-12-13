@@ -41,6 +41,28 @@ struct DueTask: Identifiable, Codable, Equatable {
     }
 }
 
+/// Ein Todoist-Projekt für die Auswahl beim Anlegen. `depth`: Einrückung für Unterprojekte.
+struct TodoistProject: Identifiable, Codable, Equatable, Hashable {
+    let id: String
+    let name: String
+    let inbox: Bool
+    var depth: Int = 0
+}
+
+/// Eingaben aus „Neue Aufgabe“.
+struct NewTaskDraft {
+    var title: String
+    var note: String
+    /// Tagesbeginn oder nil für „ohne Datum“.
+    var day: Date?
+    /// Uhrzeit (Stunde, Minute) oder nil für ganztägig.
+    var time: DateComponents?
+    /// nil = Inbox.
+    var projectId: String?
+    /// Setzt das Etikett @für-claude.
+    var forClaude: Bool
+}
+
 /// Todoist-Schlüssel im Schlüsselbund. Verlässt das iPhone nicht (kein iCloud-Abgleich).
 enum TodoistKeychain {
     private static let service = "de.einkaufsliste.einkauf.todoist"
@@ -132,6 +154,31 @@ struct TodoistClient {
         let id: String
         let name: String
         let inboxProject: Bool?
+        let parentId: String?
+        let childOrder: Int?
+    }
+
+    /// Projekte in Todoist-Reihenfolge, Unterprojekte direkt unter ihrem Oberprojekt.
+    private static func ordered(_ dtos: [ProjectDTO]) -> [TodoistProject] {
+        let ids = Set(dtos.map(\.id))
+        var children: [String: [ProjectDTO]] = [:]
+        for dto in dtos {
+            let parent = dto.parentId.flatMap { ids.contains($0) ? $0 : nil } ?? ""
+            children[parent, default: []].append(dto)
+        }
+        var result: [TodoistProject] = []
+        func walk(_ parent: String, _ depth: Int) {
+            let list = (children[parent] ?? []).sorted { ($0.childOrder ?? 0) < ($1.childOrder ?? 0) }
+            for dto in list {
+                result.append(TodoistProject(id: dto.id,
+                                             name: dto.inboxProject == true ? "Inbox" : dto.name,
+                                             inbox: dto.inboxProject == true,
+                                             depth: depth))
+                if depth < 6 { walk(dto.id, depth + 1) }
+            }
+        }
+        walk("", 0)
+        return result
     }
 
     private static let decoder: JSONDecoder = {
@@ -191,40 +238,79 @@ struct TodoistClient {
         _ = try await request("/projects", query: "limit=1")
     }
 
-    /// Heute und überfällig, ohne die verborgenen Etiketten.
-    func dueTasks() async throws -> [DueTask] {
+    /// Heute und überfällig, ohne die verborgenen Etiketten; dazu alle Projekte.
+    func dueTasks() async throws -> (tasks: [DueTask], projects: [TodoistProject]) {
         async let tasksCall: [TaskDTO] = all("/tasks/filter",
                                              query: "query=" + Self.encode("today | overdue") + "&lang=en&limit=200")
         async let projectsCall: [ProjectDTO] = all("/projects", query: "limit=200")
         let (tasks, projects) = try await (tasksCall, projectsCall)
 
+        let ordered = Self.ordered(projects)
         var names: [String: String] = [:]
-        for project in projects {
-            names[project.id] = project.inboxProject == true ? "Inbox" : project.name
-        }
-        let hidden = Set(Self.hiddenLabels.map(Self.normalized))
+        for project in ordered { names[project.id] = project.name }
 
-        return tasks.compactMap { dto in
-            guard let due = dto.due,
-                  let parsed = Self.parseDue(due.datetime ?? due.date) else { return nil }
-            let labels = dto.labels ?? []
-            if labels.contains(where: { hidden.contains(Self.normalized($0)) }) { return nil }
-            var task = DueTask(id: dto.id,
-                               title: dto.content,
-                               note: dto.description ?? "",
-                               project: dto.projectId.flatMap { names[$0] } ?? "",
-                               labels: labels,
-                               priority: dto.priority ?? 1,
-                               day: parsed.day,
-                               time: parsed.time,
-                               recurring: due.isRecurring ?? false,
-                               order: dto.childOrder ?? 0)
-            task.dueRaw = due.datetime ?? due.date
-            task.dueString = due.string
-            task.dueLang = due.lang
-            task.dueTimezone = due.timezone
+        let list: [DueTask] = tasks.compactMap { dto in
+            guard let task = Self.makeTask(dto, names: names), !Self.isHidden(task) else { return nil }
             return task
         }
+        return (list, ordered)
+    }
+
+    /// Nur die Projekte (für „Neue Aufgabe“, falls noch keine geladen sind).
+    func projects() async throws -> [TodoistProject] {
+        Self.ordered(try await all("/projects", query: "limit=200"))
+    }
+
+    static func isHidden(_ task: DueTask) -> Bool {
+        let hidden = Set(hiddenLabels.map(normalized))
+        return task.labels.contains { hidden.contains(normalized($0)) }
+    }
+
+    /// Aufgabe aus Todoist in die Form für „Fällig“. nil ohne Datum.
+    private static func makeTask(_ dto: TaskDTO, names: [String: String]) -> DueTask? {
+        guard let due = dto.due, let parsed = parseDue(due.datetime ?? due.date) else { return nil }
+        var task = DueTask(id: dto.id,
+                           title: dto.content,
+                           note: dto.description ?? "",
+                           project: dto.projectId.flatMap { names[$0] } ?? "",
+                           labels: dto.labels ?? [],
+                           priority: dto.priority ?? 1,
+                           day: parsed.day,
+                           time: parsed.time,
+                           recurring: due.isRecurring ?? false,
+                           order: dto.childOrder ?? 0)
+        task.dueRaw = due.datetime ?? due.date
+        task.dueString = due.string
+        task.dueLang = due.lang
+        task.dueTimezone = due.timezone
+        return task
+    }
+
+    /// Legt eine Aufgabe über die Sync-Schnittstelle an (item_add).
+    /// `uuid` bleibt bei einem Wiederholungsversuch gleich: Todoist führt denselben Befehl nur einmal aus,
+    /// so entsteht nach einem Netzfehler keine doppelte Aufgabe.
+    /// Gibt die neue Aufgabe zurück, wenn sie ein Datum hat und sich nachlesen lässt.
+    func add(_ draft: NewTaskDraft, raw: String?, uuid: String, names: [String: String]) async throws -> DueTask? {
+        let tempId = "neu-" + uuid
+        var args: [String: Any] = ["content": draft.title]
+        let note = draft.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !note.isEmpty { args["description"] = note }
+        if let project = draft.projectId { args["project_id"] = project }
+        if draft.forClaude { args["labels"] = ["für-claude"] }
+        if let raw { args["due"] = ["date": raw] }
+        let command: [String: Any] = ["type": "item_add", "uuid": uuid, "temp_id": tempId, "args": args]
+        let json = try JSONSerialization.data(withJSONObject: [command])
+        let form = "commands=" + Self.encode(String(decoding: json, as: UTF8.self))
+        let data = try await request("/sync", method: "POST", form: form)
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let status = object["sync_status"] as? [String: Any],
+              (status[uuid] as? String) == "ok" else { throw TodoistError.rejected }
+        guard raw != nil,
+              let mapping = object["temp_id_mapping"] as? [String: Any],
+              let id = mapping[tempId] as? String,
+              let fresh = try? await request("/tasks/\(Self.encode(id))"),
+              let dto = try? Self.decoder.decode(TaskDTO.self, from: fresh) else { return nil }
+        return Self.makeTask(dto, names: names)
     }
 
     /// Fälligkeit einer einzelnen Aufgabe frisch lesen (zur Prüfung nach dem Verschieben).
@@ -316,6 +402,11 @@ final class TodoistModel: ObservableObject {
     /// Gerade in die Zukunft verschoben: bleiben bis zum nächsten Laden blass stehen, mit „Rückgängig“.
     /// Wert: die Aufgabe vor dem Verschieben und der neue Tag.
     @Published private(set) var moved: [String: (before: DueTask, day: Date)] = [:]
+    /// Projekte für „Neue Aufgabe“ (Inbox zuerst, wie in Todoist).
+    @Published private(set) var projects: [TodoistProject] = []
+    /// Kurze Bestätigung nach „Neue Aufgabe“, z. B. „Angelegt für Mo, 14.12. · Inbox“.
+    @Published private(set) var notice: String?
+    private var noticeTask: Task<Void, Never>?
 
     private static let cacheKey = "todoist.faellig.cache"
     private var loading = false
@@ -323,6 +414,8 @@ final class TodoistModel: ObservableObject {
     private struct Cache: Codable {
         let tasks: [DueTask]
         let date: Date
+        /// Optional, damit der gespeicherte Stand aus Build 12/13 lesbar bleibt.
+        var projects: [TodoistProject]? = nil
     }
 
     init() {
@@ -330,7 +423,14 @@ final class TodoistModel: ObservableObject {
            let cache = try? JSONDecoder().decode(Cache.self, from: data) {
             tasks = cache.tasks
             updated = cache.date
+            projects = cache.projects ?? []
             loaded = true
+        }
+    }
+
+    private func saveCache(date: Date) {
+        if let data = try? JSONEncoder().encode(Cache(tasks: tasks, date: date, projects: projects)) {
+            UserDefaults.standard.set(data, forKey: Self.cacheKey)
         }
     }
 
@@ -361,15 +461,14 @@ final class TodoistModel: ObservableObject {
         defer { loading = false }
         do {
             let fresh = try await TodoistClient(token: token).dueTasks()
-            tasks = fresh
+            tasks = fresh.tasks
+            projects = fresh.projects
             done = []
             moved = [:]
             updated = Date()
             problem = nil
             loaded = true
-            if let data = try? JSONEncoder().encode(Cache(tasks: fresh, date: Date())) {
-                UserDefaults.standard.set(data, forKey: Self.cacheKey)
-            }
+            saveCache(date: Date())
         } catch let error as TodoistError {
             problem = error.text
             loaded = true
@@ -467,6 +566,70 @@ final class TodoistModel: ObservableObject {
         return formatter.string(from: time)
     }
 
+    /// Lädt die Projekte nach, falls noch keine da sind (z. B. erster Start ohne Netz).
+    func loadProjectsIfNeeded() async {
+        guard projects.isEmpty, let token = TodoistKeychain.read(),
+              let list = try? await TodoistClient(token: token).projects() else { return }
+        projects = list
+    }
+
+    /// Legt eine Aufgabe an. Wirft den Fehler weiter, damit die Eingabe stehen bleibt.
+    /// Fällt sie auf heute oder früher und ist nicht verborgen, erscheint sie sofort unter „Fällig“.
+    func create(_ draft: NewTaskDraft, uuid: String) async throws {
+        guard let token = TodoistKeychain.read() else { throw TodoistError.unauthorized }
+        let calendar = Calendar.current
+        var raw: String?
+        if let day = draft.day {
+            let start = calendar.startOfDay(for: day)
+            var moment: Date?
+            if let time = draft.time {
+                moment = calendar.date(bySettingHour: time.hour ?? 0, minute: time.minute ?? 0, second: 0, of: start)
+            }
+            raw = Self.raw(day: start, time: moment, fixedZone: false)
+        }
+        var names: [String: String] = [:]
+        for project in projects { names[project.id] = project.name }
+        let created = try await TodoistClient(token: token).add(draft, raw: raw, uuid: uuid, names: names)
+
+        let today = calendar.startOfDay(for: Date())
+        if let created, created.day <= today, !TodoistClient.isHidden(created),
+           !tasks.contains(where: { $0.id == created.id }) {
+            tasks.append(created)
+            saveCache(date: updated ?? Date())
+        }
+        problem = nil
+
+        let project = draft.projectId.flatMap { id in projects.first { $0.id == id }?.name } ?? "Inbox"
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "de_DE")
+        var when = "ohne Datum"
+        if let day = draft.day {
+            let start = calendar.startOfDay(for: day)
+            if start == today {
+                when = "für heute"
+            } else if let tomorrow = calendar.date(byAdding: .day, value: 1, to: today), start == tomorrow {
+                when = "für morgen"
+            } else {
+                formatter.dateFormat = "EE, d.M."
+                when = "für " + formatter.string(from: start)
+            }
+            if let time = draft.time {
+                when += String(format: ", %02d:%02d", time.hour ?? 0, time.minute ?? 0)
+            }
+        }
+        showNotice(draft.forClaude ? "An Claude übergeben · \(project)" : "Angelegt \(when) · \(project)")
+    }
+
+    private func showNotice(_ text: String) {
+        notice = text
+        noticeTask?.cancel()
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.notice = nil
+        }
+    }
+
     /// Prüft den Schlüssel bei Todoist und speichert ihn erst dann. Gibt einen Fehlertext zurück oder nil.
     func saveToken(_ raw: String) async -> String? {
         let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -491,6 +654,8 @@ final class TodoistModel: ObservableObject {
         tasks = []
         done = []
         moved = [:]
+        projects = []
+        notice = nil
         updated = nil
         problem = nil
         loaded = false

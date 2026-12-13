@@ -13,6 +13,7 @@ struct FaelligCard: View {
     var openSettings: () -> Void
     @State private var expanded = false
     @State private var detail: DueTask?
+    @State private var adding = false
 
     private static let limit = 8
 
@@ -22,7 +23,33 @@ struct FaelligCard: View {
         let open = all.filter { !todoist.done.contains($0.id) && todoist.moved[$0.id] == nil }.count
 
         InfoCard {
-            CardLabel(text: todoist.hasToken && !all.isEmpty ? "Fällig · Todoist · \(open)" : "Fällig · Todoist")
+            HStack(alignment: .center) {
+                CardLabel(text: todoist.hasToken && !all.isEmpty ? "Fällig · Todoist · \(open)" : "Fällig · Todoist")
+                Spacer(minLength: 8)
+                if todoist.hasToken {
+                    Button {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        adding = true
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 24))
+                            .foregroundStyle(Theme.green)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, -12)
+                    .padding(.trailing, -8)
+                    .accessibilityLabel("Neue Aufgabe")
+                }
+            }
+            if let notice = todoist.notice {
+                Label(notice, systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.green)
+                    .padding(.top, 6)
+                    .transition(.opacity)
+            }
             if !todoist.hasToken {
                 Text("Todoist ist noch nicht verbunden.")
                     .font(.system(size: 15))
@@ -82,6 +109,10 @@ struct FaelligCard: View {
         .sheet(item: $detail) { task in
             TaskDetailView(task: task, today: today, todoist: todoist)
         }
+        .sheet(isPresented: $adding) {
+            NewTaskView(todoist: todoist, today: today)
+        }
+        .animation(.easeInOut(duration: 0.2), value: todoist.notice)
     }
 
     private func problemText(_ problem: String) -> String {
@@ -565,5 +596,327 @@ struct SettingsView: View {
         }
         .tint(Theme.ink)
         .preferredColorScheme(.light)
+    }
+}
+
+/// Datum beim Anlegen: vorgewählt „Heute“.
+private enum NewDue: Equatable {
+    case today, tomorrow, nextWeek, none, custom
+}
+
+/// „Neue Aufgabe“: Titel (diktierbar über die Tastatur), Beschreibung (einklappbar),
+/// Datum, Projekt (vorgewählt Inbox), Schalter „Für Claude“ (@für-claude).
+/// Schließt nach dem Anlegen. Ohne Netz bleibt alles stehen; ein zweiter Versuch legt nichts doppelt an.
+struct NewTaskView: View {
+    @ObservedObject var todoist: TodoistModel
+    let today: Date
+    @Environment(\.dismiss) private var dismiss
+
+    private enum Field { case title, note }
+    @FocusState private var focus: Field?
+
+    @State private var title = ""
+    @State private var note = ""
+    @State private var showNote = false
+    @State private var due: NewDue = .today
+    @State private var customDay: Date
+    @State private var customTime: DateComponents?
+    @State private var projectId: String?
+    @State private var forClaude = false
+    @State private var busy = false
+    @State private var error: String?
+    /// Bleibt nach einem Netzfehler gleich, damit Todoist den Befehl nur einmal ausführt.
+    @State private var commandId = UUID().uuidString.lowercased()
+
+    init(todoist: TodoistModel, today: Date) {
+        self.todoist = todoist
+        self.today = today
+        _customDay = State(initialValue: Calendar.current.date(byAdding: .day, value: 1, to: today) ?? today)
+    }
+
+    private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func day(plus days: Int) -> Date {
+        Calendar.current.date(byAdding: .day, value: days, to: today) ?? today
+    }
+
+    private func dayLabel(_ day: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "de_DE")
+        formatter.dateFormat = "EE, d.M."
+        return formatter.string(from: day)
+    }
+
+    private var customLabel: String {
+        var text = dayLabel(customDay)
+        if let customTime {
+            text += String(format: ", %02d:%02d", customTime.hour ?? 0, customTime.minute ?? 0)
+        }
+        return text
+    }
+
+    private var chosenDay: Date? {
+        switch due {
+        case .today: return today
+        case .tomorrow: return day(plus: 1)
+        case .nextWeek: return day(plus: 7)
+        case .none: return nil
+        case .custom: return customDay
+        }
+    }
+
+    /// Andere Projekte als die Inbox, eingerückt wie in Todoist.
+    private var otherProjects: [TodoistProject] { todoist.projects.filter { !$0.inbox } }
+
+    private func dueRow(_ title: String, _ value: NewDue, detail: String? = nil) -> some View {
+        Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            due = value
+        } label: {
+            HStack {
+                Text(title).foregroundStyle(Theme.ink)
+                Spacer()
+                if let detail {
+                    Text(detail).foregroundStyle(Theme.muted)
+                }
+                Image(systemName: "checkmark")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Theme.green)
+                    .opacity(due == value ? 1 : 0)
+                    .frame(width: 20)
+            }
+            .contentShape(Rectangle())
+        }
+        .disabled(busy)
+    }
+
+    private func save() {
+        guard !busy, !trimmedTitle.isEmpty else { return }
+        busy = true
+        error = nil
+        focus = nil
+        let draft = NewTaskDraft(title: trimmedTitle,
+                                 note: showNote ? note : "",
+                                 day: chosenDay,
+                                 time: due == .custom ? customTime : nil,
+                                 projectId: projectId,
+                                 forClaude: forClaude)
+        Task {
+            do {
+                try await todoist.create(draft, uuid: commandId)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                busy = false
+                dismiss()
+            } catch let failure as TodoistError {
+                // Nur nach einem Netzfehler dieselbe Kennung behalten (vielleicht kam der Befehl doch an).
+                if failure != .network { commandId = UUID().uuidString.lowercased() }
+                error = failure.text + " Nichts angelegt."
+                busy = false
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            } catch {
+                self.error = TodoistError.network.text + " Nichts angelegt."
+                busy = false
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    TextField("Was ist zu tun?", text: $title, axis: .vertical)
+                        .font(.system(size: 17))
+                        .lineLimit(1...4)
+                        .focused($focus, equals: .title)
+                        .submitLabel(.done)
+                        .onChange(of: title) { _, text in
+                            // Zeilenumbruch (Taste „Fertig“) heißt: anlegen.
+                            if text.contains("\n") {
+                                title = text.replacingOccurrences(of: "\n", with: " ")
+                                save()
+                            }
+                        }
+                        .disabled(busy)
+                    if showNote {
+                        TextField("Beschreibung", text: $note, axis: .vertical)
+                            .font(.system(size: 15))
+                            .lineLimit(3...10)
+                            .focused($focus, equals: .note)
+                            .disabled(busy)
+                    } else {
+                        Button {
+                            showNote = true
+                            focus = .note
+                        } label: {
+                            Label("Beschreibung hinzufügen", systemImage: "text.alignleft")
+                                .font(.system(size: 15))
+                                .foregroundStyle(Theme.green)
+                        }
+                        .disabled(busy)
+                    }
+                } footer: {
+                    Text("Diktieren: Mikrofon auf der Tastatur.")
+                }
+
+                if busy || error != nil {
+                    Section {
+                        if busy {
+                            HStack {
+                                ProgressView()
+                                Text("Wird angelegt …").foregroundStyle(Theme.muted)
+                            }
+                        }
+                        if let error {
+                            Text(error)
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.overdue)
+                        }
+                    }
+                }
+
+                Section("Datum") {
+                    dueRow("Heute", .today, detail: dayLabel(today))
+                    dueRow("Morgen", .tomorrow, detail: dayLabel(day(plus: 1)))
+                    dueRow("Nächste Woche", .nextWeek, detail: dayLabel(day(plus: 7)))
+                    dueRow("Ohne Datum", .none)
+                    NavigationLink {
+                        NewTaskDatePicker(today: today, day: $customDay, time: $customTime) {
+                            due = .custom
+                        }
+                    } label: {
+                        HStack {
+                            Text("Datum wählen").foregroundStyle(Theme.ink)
+                            Spacer()
+                            if due == .custom {
+                                Text(customLabel).foregroundStyle(Theme.muted)
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(Theme.green)
+                            }
+                        }
+                    }
+                    .disabled(busy)
+                }
+
+                Section {
+                    Picker("Projekt", selection: $projectId) {
+                        Text("Inbox").tag(String?.none)
+                        ForEach(otherProjects) { project in
+                            Text(String(repeating: "    ", count: project.depth) + project.name)
+                                .tag(Optional(project.id))
+                        }
+                    }
+                    .pickerStyle(.navigationLink)
+                    .disabled(busy)
+                    Toggle(isOn: $forClaude) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Für Claude").foregroundStyle(Theme.ink)
+                            Text("@für-claude").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                        }
+                    }
+                    .tint(Theme.green)
+                    .disabled(busy)
+                } footer: {
+                    if forClaude {
+                        Text("Der Heim-PC-Claude arbeitet die Aufgabe ab. Sie erscheint nicht unter „Fällig“.")
+                    } else if due != .today {
+                        Text("„Fällig“ zeigt nur heute und überfällig. Die Aufgabe steht in Todoist und erscheint dort an ihrem Tag.")
+                    }
+                }
+            }
+            .navigationTitle("Neue Aufgabe")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Abbrechen") { dismiss() }
+                        .disabled(busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Anlegen", action: save)
+                        .fontWeight(.bold)
+                        .disabled(busy || trimmedTitle.isEmpty)
+                }
+            }
+            .task {
+                await todoist.loadProjectsIfNeeded()
+            }
+            .onAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { focus = .title }
+            }
+        }
+        .tint(Theme.ink)
+        .preferredColorScheme(.light)
+        // Kein versehentliches Wegwischen, wenn schon etwas eingetippt oder diktiert ist.
+        .interactiveDismissDisabled(busy || !trimmedTitle.isEmpty || !note.isEmpty)
+    }
+}
+
+/// „Datum wählen“ beim Anlegen: Kalender ab heute, Schalter „Mit Uhrzeit“ (vorbelegt 9:00).
+struct NewTaskDatePicker: View {
+    let today: Date
+    @Binding var day: Date
+    @Binding var time: DateComponents?
+    var choose: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var pickedDay: Date
+    @State private var withTime: Bool
+    @State private var clock: Date
+
+    init(today: Date, day: Binding<Date>, time: Binding<DateComponents?>, choose: @escaping () -> Void) {
+        self.today = today
+        _day = day
+        _time = time
+        self.choose = choose
+        _pickedDay = State(initialValue: max(day.wrappedValue, today))
+        _withTime = State(initialValue: time.wrappedValue != nil)
+        let calendar = Calendar.current
+        let start = time.wrappedValue ?? DateComponents(hour: 9, minute: 0)
+        _clock = State(initialValue: calendar.date(bySettingHour: start.hour ?? 9, minute: start.minute ?? 0,
+                                                   second: 0, of: today) ?? today)
+    }
+
+    private var label: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "de_DE")
+        formatter.dateFormat = "EE, d.M."
+        var text = formatter.string(from: pickedDay)
+        if withTime {
+            formatter.dateFormat = "HH:mm"
+            text += ", " + formatter.string(from: clock)
+        }
+        return text
+    }
+
+    var body: some View {
+        List {
+            Section {
+                DatePicker("Tag", selection: $pickedDay, in: today..., displayedComponents: .date)
+                    .datePickerStyle(.graphical)
+                    .environment(\.locale, Locale(identifier: "de_DE"))
+            }
+            Section {
+                Toggle("Mit Uhrzeit", isOn: $withTime)
+                    .tint(Theme.green)
+                if withTime {
+                    DatePicker("Uhrzeit", selection: $clock, displayedComponents: .hourAndMinute)
+                        .environment(\.locale, Locale(identifier: "de_DE"))
+                }
+            }
+            Section {
+                Button {
+                    day = Calendar.current.startOfDay(for: pickedDay)
+                    time = withTime ? Calendar.current.dateComponents([.hour, .minute], from: clock) : nil
+                    choose()
+                    dismiss()
+                } label: {
+                    Text("Übernehmen: \(label)")
+                        .fontWeight(.bold)
+                        .foregroundStyle(Theme.green)
+                }
+            }
+        }
+        .navigationTitle("Datum wählen")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
