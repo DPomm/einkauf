@@ -22,7 +22,8 @@ enum LiveActivityManager {
 
     static func state(open: [ShoppingItem], doneCount: Int) -> EinkaufAttributes.ContentState {
         let shown = open.prefix(maxShownItems).map {
-            EinkaufAttributes.Item(id: $0.id, title: $0.title, category: $0.category.name)
+            EinkaufAttributes.Item(id: $0.id, title: $0.title, category: $0.category.name,
+                                   quantity: $0.quantity)
         }
         return EinkaufAttributes.ContentState(
             openItems: Array(shown), openCount: open.count, doneCount: doneCount)

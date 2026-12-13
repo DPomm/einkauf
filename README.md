@@ -2,6 +2,7 @@
 
 Eigene iPhone-App für die Laden-Listen in Erinnerungen: **Globus, Rewe, Dienst, Drogerie** (eine Liste je Laden):
 
+- **Hinzufügen:** Plus-Knopf unten, Artikel plus optionale Menge (nur Zahl). In Erinnerungen steht dann „10 × Erbsen“. Mehrere auf einmal mit Komma: „Brot, 10 Erbsen“.
 - **Laden-Wahl:** oben zwischen den Listen umschalten. Während ein Einkauf läuft, bleibt der Laden fest.
 
 - **Einkaufsmodus:** große Zeilen zum Abhaken, nach Bereichen im Laden sortiert, Bildschirm bleibt an.

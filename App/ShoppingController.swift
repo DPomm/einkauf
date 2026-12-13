@@ -93,6 +93,32 @@ final class ShoppingController: ObservableObject {
         await reload()
     }
 
+    /// Trägt Artikel in die Liste des gewählten Ladens ein.
+    /// „Brot, 10 Erbsen“ ergibt zwei Einträge. Das Mengenfeld gilt nur,
+    /// wenn genau ein Artikel ohne eigene Zahl eingegeben wurde.
+    /// Gibt die Zahl der eingetragenen Artikel zurück.
+    @discardableResult
+    func add(text: String, quantityField: String) async -> Int {
+        let parts = text.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let fieldQuantity = Int(quantityField.filter(\.isNumber))
+        var added = 0
+        for part in parts {
+            var (name, quantity) = ItemText.parse(part)
+            if parts.count == 1, quantity == nil { quantity = fieldQuantity }
+            guard !name.isEmpty else { continue }
+            if store.add(name: name, quantity: quantity, to: selectedShop) { added += 1 }
+        }
+        if added > 0 {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } else if !parts.isEmpty {
+            errorMessage = "Eintragen in „\(selectedShop)“ hat nicht geklappt."
+        }
+        await reload()
+        return added
+    }
+
     /// Wird vom Knopf in der Live-Aktivität aufgerufen.
     func checkOff(id: String) async {
         store.setDone(true, id: id)

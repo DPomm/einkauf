@@ -7,6 +7,7 @@ struct EinkaufAttributes: ActivityAttributes {
         var id: String
         var title: String
         var category: String
+        var quantity: Int?
     }
 
     struct ContentState: Codable, Hashable {

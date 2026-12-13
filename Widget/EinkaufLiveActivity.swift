@@ -101,6 +101,11 @@ struct ItemButtons: View {
                             .foregroundStyle(onDark ? Color.white : Theme.ink)
                             .lineLimit(1)
                         Spacer(minLength: 0)
+                        if let quantity = item.quantity {
+                            Text("\(quantity)")
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundStyle(onDark ? Color.white : Theme.ink)
+                        }
                     }
                     .frame(minHeight: 30)
                     .contentShape(Rectangle())
