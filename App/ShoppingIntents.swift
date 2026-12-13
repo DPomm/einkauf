@@ -7,7 +7,7 @@ import Foundation
 struct StartShoppingIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Einkauf starten"
     static var description = IntentDescription(
-        "Zeigt die Liste „Einkäufe“ als Live-Aktivität auf dem Sperrbildschirm.")
+        "Zeigt die Liste des gewählten Ladens als Live-Aktivität auf dem Sperrbildschirm.")
 
     init() {}
 

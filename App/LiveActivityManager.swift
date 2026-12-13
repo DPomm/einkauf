@@ -3,7 +3,8 @@ import Foundation
 
 /// Startet, aktualisiert und beendet die Live-Aktivität auf dem Sperrbildschirm.
 enum LiveActivityManager {
-    static let maxShownItems = 4
+    /// Mehr passt im neuen Design nicht sicher auf den Sperrbildschirm (Höhe max. 160 pt).
+    static let maxShownItems = 3
 
     private static var running: [Activity<EinkaufAttributes>] {
         Activity<EinkaufAttributes>.activities.filter {
@@ -27,11 +28,11 @@ enum LiveActivityManager {
             openItems: Array(shown), openCount: open.count, doneCount: doneCount)
     }
 
-    static func start(open: [ShoppingItem], doneCount: Int) async throws {
+    static func start(shop: String, open: [ShoppingItem], doneCount: Int) async throws {
         await end()
         let content = ActivityContent(state: state(open: open, doneCount: doneCount), staleDate: nil)
         _ = try Activity<EinkaufAttributes>.request(
-            attributes: EinkaufAttributes(listName: ReminderStore.listName),
+            attributes: EinkaufAttributes(listName: shop),
             content: content,
             pushType: nil)
     }

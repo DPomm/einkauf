@@ -1,6 +1,8 @@
 # Einkauf
 
-Eigene iPhone-App für die Erinnerungen-Liste **„Einkäufe“**:
+Eigene iPhone-App für die Laden-Listen in Erinnerungen: **Globus, Rewe, Dienst, Drogerie** (eine Liste je Laden):
+
+- **Laden-Wahl:** oben zwischen den Listen umschalten. Während ein Einkauf läuft, bleibt der Laden fest.
 
 - **Einkaufsmodus:** große Zeilen zum Abhaken, nach Bereichen im Laden sortiert, Bildschirm bleibt an.
 - **Live-Aktivität:** Sperrbildschirm und Dynamic Island zeigen die nächsten Artikel; ein Tipp hakt sie direkt ab.
@@ -38,7 +40,8 @@ Neuer Code auf GitHub → neuer Build → neue IPA. In SideStore die IPA wie obe
 
 ## Gut zu wissen
 
-- Die App sucht die Liste über ihren Namen. Wenn du sie umbenennst, `listName` in `App/ReminderStore.swift` anpassen.
+- Die App sucht die Listen über ihren Namen. Neue oder umbenannte Läden in `shopNames` in `App/ReminderStore.swift` eintragen.
+- Farben stehen in `Shared/Theme.swift`.
 - Die Sortierung nach Bereichen läuft über Stichwörter in `App/Category.swift`. Landet etwas falsch, dort ein Stichwort ergänzen.
 - Fügt jemand während des Einkaufs etwas zur Liste hinzu, erscheint es in der Live-Aktivität erst, wenn du einen Artikel abhakst oder die App öffnest.
 - Live-Aktivitäten laufen laut iOS höchstens etwa 8 Stunden, das reicht für einen Einkauf.

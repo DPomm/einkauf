@@ -15,10 +15,13 @@ struct ShoppingItem: Identifiable, Hashable {
     }
 }
 
-/// Liest und schreibt die Erinnerungen-Liste „Einkäufe“.
+/// Liest und schreibt die Laden-Listen in Erinnerungen (eine Liste je Laden).
 final class ReminderStore {
     static let shared = ReminderStore()
-    static let listName = "Einkäufe"
+
+    /// Die Laden-Listen in der Reihenfolge der Knöpfe oben in der App.
+    /// Die Namen müssen genau so in Erinnerungen stehen.
+    static let shopNames = ["Globus", "Rewe", "Dienst", "Drogerie"]
 
     let eventStore = EKEventStore()
 
@@ -34,19 +37,25 @@ final class ReminderStore {
         }
     }
 
-    func shoppingList() -> EKCalendar? {
-        eventStore.calendars(for: .reminder).first { $0.title == Self.listName }
+    /// Die Laden-Listen, die es in Erinnerungen tatsächlich gibt, in fester Reihenfolge.
+    func availableShops() -> [String] {
+        let titles = Set(eventStore.calendars(for: .reminder).map(\.title))
+        return Self.shopNames.filter { titles.contains($0) }
     }
 
-    func openItems() async -> [ShoppingItem] {
-        guard let list = shoppingList() else { return [] }
+    func list(named name: String) -> EKCalendar? {
+        eventStore.calendars(for: .reminder).first { $0.title == name }
+    }
+
+    func openItems(in name: String) async -> [ShoppingItem] {
+        guard let list = list(named: name) else { return [] }
         let predicate = eventStore.predicateForIncompleteReminders(
             withDueDateStarting: nil, ending: nil, calendars: [list])
         return await fetch(predicate)
     }
 
-    func completedItems(since date: Date) async -> [ShoppingItem] {
-        guard let list = shoppingList() else { return [] }
+    func completedItems(in name: String, since date: Date) async -> [ShoppingItem] {
+        guard let list = list(named: name) else { return [] }
         let predicate = eventStore.predicateForCompletedReminders(
             withCompletionDateStarting: date, ending: nil, calendars: [list])
         return await fetch(predicate)

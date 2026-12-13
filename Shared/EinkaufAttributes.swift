@@ -10,11 +10,12 @@ struct EinkaufAttributes: ActivityAttributes {
     }
 
     struct ContentState: Codable, Hashable {
-        /// Die nächsten offenen Artikel in Laden-Reihenfolge (höchstens 4).
+        /// Die nächsten offenen Artikel in Laden-Reihenfolge (höchstens 3).
         var openItems: [Item]
         var openCount: Int
         var doneCount: Int
     }
 
+    /// Name des Ladens bzw. der Erinnerungen-Liste, z. B. „Globus“.
     var listName: String
 }
