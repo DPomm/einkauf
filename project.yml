@@ -1,4 +1,16 @@
 # Aus dieser Datei erzeugt XcodeGen das Xcode-Projekt (passiert automatisch bei GitHub).
+#
+# Aufbau des Codes:
+#   Einkauf/  Einkauf allein (Listen, Hinzufügen, Live-Aktivität, Laden-Erkennung).
+#             Kennt das Cockpit nicht. Daraus kann später eine eigene Einkauf-App
+#             für die Familie entstehen: neues Ziel mit Einkauf + Shared + eigenem Einstieg.
+#   Cockpit/  Tab-Leiste, Heute, Projekte und alles Spätere. Baut auf Einkauf auf.
+#   App/      Einstieg der App „Cockpit“ und Symbol.
+#   Shared/   Teile, die App und Live-Aktivität gemeinsam nutzen.
+#   Widget/   Live-Aktivität auf dem Sperrbildschirm.
+#
+# Der interne Name „Einkauf“ und die Kennung de.einkaufsliste.einkauf bleiben,
+# damit iloader die bestehende App ersetzt (keine neue App-ID).
 name: Einkauf
 options:
   bundleIdPrefix: de.einkaufsliste
@@ -19,11 +31,13 @@ targets:
     platform: iOS
     sources:
       - App
+      - Einkauf
+      - Cockpit
       - Shared
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: Einkauf
+        CFBundleDisplayName: Cockpit
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
@@ -32,8 +46,8 @@ targets:
         NSSupportsLiveActivities: true
         NSRemindersFullAccessUsageDescription: Die App liest und hakt die Artikel deiner Laden-Listen ab.
         NSRemindersUsageDescription: Die App liest und hakt die Artikel deiner Laden-Listen ab.
-        NSCalendarsFullAccessUsageDescription: Die Seite „Heute“ zeigt deine Termine von heute aus allen Kalendern. Die App ändert nichts im Kalender.
-        NSCalendarsUsageDescription: Die Seite „Heute“ zeigt deine Termine von heute aus allen Kalendern.
+        NSCalendarsFullAccessUsageDescription: Die Seite „Heute“ zeigt deine Termine von heute aus den Kalendern, die du auswählst. Die App ändert nichts im Kalender.
+        NSCalendarsUsageDescription: Die Seite „Heute“ zeigt deine Termine von heute aus den Kalendern, die du auswählst.
         NSLocationWhenInUseUsageDescription: Die App erkennt deine Stammläden und erinnert dich dort an die Einkaufsliste.
         NSLocationAlwaysAndWhenInUseUsageDescription: Damit die App dich auch bei geschlossener App am Laden an die Einkaufsliste erinnern kann, bitte „Immer“ erlauben.
     settings:

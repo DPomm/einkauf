@@ -40,8 +40,8 @@ jobs:
         run: |
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/Einkauf.app Payload/
-          zip -qry Einkauf.ipa Payload
-          ls -lh Einkauf.ipa
+          zip -qry Cockpit.ipa Payload
+          ls -lh Cockpit.ipa
 
       - name: Build-Protokoll sichern
         if: always()
@@ -54,6 +54,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: Einkauf ${{ github.run_number }}
-          files: Einkauf.ipa
+          name: Cockpit ${{ github.run_number }}
+          files: Cockpit.ipa
           make_latest: true

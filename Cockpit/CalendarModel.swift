@@ -16,7 +16,16 @@ struct DayEvent: Identifiable, Hashable {
     let past: Bool
 }
 
-/// Liest die Termine von heute aus allen Kalendern auf dem iPhone.
+/// Ein Kalender in der Auswahl.
+struct CalendarChoice: Identifiable, Hashable {
+    let id: String
+    let title: String
+    /// Konto, z. B. „iCloud“ oder eine E-Mail-Adresse.
+    let account: String
+    let color: Color
+}
+
+/// Liest die Termine von heute aus den gewählten Kalendern auf dem iPhone.
 @MainActor
 final class CalendarModel: ObservableObject {
     enum Access { case unknown, granted, denied }
@@ -24,8 +33,42 @@ final class CalendarModel: ObservableObject {
     @Published private(set) var access: Access = .unknown
     @Published private(set) var events: [DayEvent] = []
     @Published private(set) var day = Date()
+    /// Alle Kalender auf dem iPhone, für die Auswahl.
+    @Published private(set) var choices: [CalendarChoice] = []
+    /// Gewählte Kalender. nil heißt: noch nie ausgewählt, also alle.
+    @Published private(set) var selectedIDs: Set<String>? = CalendarModel.loadSelection()
 
     private let store = EKEventStore()
+    private static let selectionKey = "selectedCalendarIDs"
+
+    private static func loadSelection() -> Set<String>? {
+        (UserDefaults.standard.array(forKey: selectionKey) as? [String]).map(Set.init)
+    }
+
+    func isSelected(_ id: String) -> Bool {
+        selectedIDs?.contains(id) ?? true
+    }
+
+    /// Kein einziger vorhandener Kalender ist eingeschaltet.
+    var noneSelected: Bool {
+        !choices.isEmpty && !choices.contains { isSelected($0.id) }
+    }
+
+    func setSelected(_ on: Bool, id: String) {
+        var set = selectedIDs ?? Set(choices.map(\.id))
+        if on { set.insert(id) } else { set.remove(id) }
+        saveSelection(set)
+    }
+
+    func selectAll(_ on: Bool) {
+        saveSelection(on ? Set(choices.map(\.id)) : [])
+    }
+
+    private func saveSelection(_ set: Set<String>) {
+        selectedIDs = set
+        UserDefaults.standard.set(Array(set), forKey: Self.selectionKey)
+        Task { await reload() }
+    }
 
     private static let timeFormat: DateFormatter = {
         let formatter = DateFormatter()
@@ -52,11 +95,29 @@ final class CalendarModel: ObservableObject {
         }
         access = .granted
 
+        let allCalendars = store.calendars(for: .event)
+        choices = allCalendars.map { cal in
+            CalendarChoice(id: cal.calendarIdentifier,
+                           title: cal.title,
+                           account: cal.source?.title ?? "Sonstige",
+                           color: Color(cgColor: cal.cgColor ?? UIColor.gray.cgColor))
+        }
+        .sorted { lhs, rhs in
+            lhs.account != rhs.account
+                ? lhs.account.localizedCaseInsensitiveCompare(rhs.account) == .orderedAscending
+                : lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        }
+        let active = allCalendars.filter { isSelected($0.calendarIdentifier) }
+        // Achtung: eine leere Liste hieße bei EventKit „alle Kalender“.
+        guard !active.isEmpty else {
+            events = []
+            return
+        }
+
         let calendar = Calendar.current
         let dayStart = calendar.startOfDay(for: now)
         guard let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) else { return }
-        // calendars: nil heißt: alle Kalender (iCloud, Exchange, Google, Abos, Geburtstage …).
-        let predicate = store.predicateForEvents(withStart: dayStart, end: dayEnd, calendars: nil)
+        let predicate = store.predicateForEvents(withStart: dayStart, end: dayEnd, calendars: active)
         let found = store.events(matching: predicate).filter { $0.status != .canceled }
 
         events = found.map { event in

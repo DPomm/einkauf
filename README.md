@@ -1,6 +1,8 @@
-# Einkauf
+# Cockpit (Repo „einkauf“)
 
-Der iPhone-Begleiter. Unten eine Tab-Leiste: **Heute** (Datum, Termine von heute aus allen Kalendern, Einkauf-Kachel), **Projekte** (noch Platzhalter), **Dateien** (grau, noch nicht da), **Einkauf**. Herunterziehen auf „Heute“ lädt neu.
+Der iPhone-Begleiter „Cockpit“. Unten eine Tab-Leiste: **Heute** (Datum, Termine von heute aus den gewählten Kalendern – Auswahl über das Zahnrad –, Einkauf-Kachel), **Projekte** (noch Platzhalter), **Dateien** (grau, noch nicht da), **Einkauf**. Herunterziehen auf „Heute“ lädt neu.
+
+Der Code ist geteilt: `Einkauf/` ist der Einkauf allein und kennt das Cockpit nicht, damit daraus später eine eigene Einkauf-App werden kann. `Cockpit/` enthält Tab-Leiste, Heute und Projekte. Die App-Kennung bleibt `de.einkaufsliste.einkauf`.
 
 Der Bereich Einkauf ist eine eigene Ansicht für die Laden-Listen in Erinnerungen: **Globus, Rewe, Dienst, Drogerie** (eine Liste je Laden):
 
@@ -31,7 +33,7 @@ Ist der Build rot, schick Claude die Fehlermeldung oder die Datei `build-log` au
 
 ## 3. App installieren
 
-1. Auf dem iPhone in Safari `https://github.com/<DEIN-NAME>/einkauf/releases/latest/download/Einkauf.ipa` öffnen und in **Dateien** speichern.
+1. Auf dem iPhone in Safari `https://github.com/<DEIN-NAME>/einkauf/releases/latest/download/Cockpit.ipa` öffnen und in **Dateien** speichern.
 2. SideStore öffnen, unter **Meine Apps** auf **+** tippen und die IPA wählen.
 3. „Einkauf“ öffnen und den **Vollzugriff auf Erinnerungen** erlauben.
 4. Falls nötig: **Einstellungen → Einkauf → Live-Aktivitäten** einschalten.

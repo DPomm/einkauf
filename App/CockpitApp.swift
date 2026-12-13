@@ -2,8 +2,10 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
+/// Einstieg der App „Cockpit“. Eine spätere Einkauf-App für die Familie
+/// bekäme einen eigenen Einstieg mit `EinkaufView()` statt `RootView()`.
 @main
-struct EinkaufApp: App {
+struct CockpitApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var controller = ShoppingController.shared
 
