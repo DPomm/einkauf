@@ -1,6 +1,8 @@
 # Einkauf
 
-Eigene iPhone-App für die Laden-Listen in Erinnerungen: **Globus, Rewe, Dienst, Drogerie** (eine Liste je Laden):
+Der iPhone-Begleiter. Unten eine Tab-Leiste: **Heute** (Datum, Termine von heute aus allen Kalendern, Einkauf-Kachel), **Projekte** (noch Platzhalter), **Dateien** (grau, noch nicht da), **Einkauf**. Herunterziehen auf „Heute“ lädt neu.
+
+Der Bereich Einkauf ist eine eigene Ansicht für die Laden-Listen in Erinnerungen: **Globus, Rewe, Dienst, Drogerie** (eine Liste je Laden):
 
 - **Hinzufügen:** Plus-Knopf unten, Artikel plus optionale Menge (nur Zahl). In Erinnerungen steht dann „10 × Erbsen“. Mehrere auf einmal mit Komma: „Brot, 10 Erbsen“.
 - **Am Laden:** Mitteilung, wenn auf der Liste etwas offen ist (Globus sofort, Rewe/Rossmann nach 3 Minuten; Mo–Sa 6–22 Uhr). Ein Tipp startet den Einkauf. Beim Wegfahren endet die Live-Aktivität von selbst. Filialen in `App/StoreLocations.swift`.

@@ -9,8 +9,9 @@ struct EinkaufApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            RootView()
                 .environmentObject(controller)
+                .environmentObject(TabRouter.shared)
         }
     }
 }
@@ -29,6 +30,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse) async {
         guard let shop = response.notification.request.content.userInfo["shop"] as? String else { return }
+        await MainActor.run { TabRouter.shared.tab = .einkauf }
         await ShoppingController.shared.startShopping(at: shop)
     }
 

@@ -2,9 +2,9 @@ import Combine
 import EventKit
 import SwiftUI
 
-struct ContentView: View {
+/// Der Bereich „Einkauf“ (bis Build 9 die ganze App).
+struct EinkaufView: View {
     @EnvironmentObject private var controller: ShoppingController
-    @Environment(\.scenePhase) private var scenePhase
     @State private var adding = false
     @State private var newText = ""
     @State private var newQuantity = ""
@@ -26,13 +26,6 @@ struct ContentView: View {
         .background(Theme.background.ignoresSafeArea())
         .foregroundStyle(Theme.ink)
         .preferredColorScheme(.light)
-        .task { await controller.setup() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await controller.reload() } }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
-            Task { await controller.reload() }
-        }
         .alert("Hinweis", isPresented: Binding(
             get: { controller.errorMessage != nil },
             set: { if !$0 { controller.errorMessage = nil } }
