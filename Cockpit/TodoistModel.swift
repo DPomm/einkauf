@@ -20,8 +20,25 @@ struct DueTask: Identifiable, Codable, Equatable {
     let time: Date?
     let recurring: Bool
     let order: Int
+    /// Fälligkeit, wie Todoist sie liefert – zum Verschieben und Zurückholen.
+    /// Optional, damit der gespeicherte Stand aus Build 12 lesbar bleibt.
+    var dueRaw: String? = nil
+    var dueString: String? = nil
+    var dueLang: String? = nil
+    var dueTimezone: String? = nil
 
     func overdue(today: Date) -> Bool { day < today }
+
+    /// Dieselbe Aufgabe mit neuem Tag (und ggf. neuer Uhrzeit).
+    func moved(day: Date, time: Date?, raw: String) -> DueTask {
+        var copy = DueTask(id: id, title: title, note: note, project: project, labels: labels,
+                           priority: priority, day: day, time: time, recurring: recurring, order: order)
+        copy.dueRaw = raw
+        copy.dueString = dueString
+        copy.dueLang = dueLang
+        copy.dueTimezone = dueTimezone
+        return copy
+    }
 }
 
 /// Todoist-Schlüssel im Schlüsselbund. Verlässt das iPhone nicht (kein iCloud-Abgleich).
@@ -65,12 +82,16 @@ enum TodoistError: Error {
     case unauthorized
     case http(Int)
     case network
+    case rejected
+    case recurrenceLost
 
     var text: String {
         switch self {
         case .unauthorized: return "Todoist-Schlüssel ungültig. Zahnrad → Todoist."
         case .http(let code): return "Todoist antwortet mit Fehler \(code)."
         case .network: return "Keine Verbindung zu Todoist."
+        case .rejected: return "Todoist hat die Änderung abgelehnt."
+        case .recurrenceLost: return "Die Wiederholung wäre verloren gegangen. Nichts verschoben."
         }
     }
 }
@@ -101,6 +122,9 @@ struct TodoistClient {
             let date: String
             let datetime: String?
             let isRecurring: Bool?
+            let string: String?
+            let lang: String?
+            let timezone: String?
         }
     }
 
@@ -116,13 +140,18 @@ struct TodoistClient {
         return decoder
     }()
 
-    private func request(_ path: String, query: String? = nil, method: String = "GET") async throws -> Data {
+    private func request(_ path: String, query: String? = nil, method: String = "GET",
+                         form: String? = nil) async throws -> Data {
         var text = Self.base + path
         if let query { text += "?" + query }
         guard let url = URL(string: text) else { throw TodoistError.network }
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let form {
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data(form.utf8)
+        }
         let data: Data
         let response: URLResponse
         do {
@@ -180,17 +209,64 @@ struct TodoistClient {
                   let parsed = Self.parseDue(due.datetime ?? due.date) else { return nil }
             let labels = dto.labels ?? []
             if labels.contains(where: { hidden.contains(Self.normalized($0)) }) { return nil }
-            return DueTask(id: dto.id,
-                           title: dto.content,
-                           note: dto.description ?? "",
-                           project: dto.projectId.flatMap { names[$0] } ?? "",
-                           labels: labels,
-                           priority: dto.priority ?? 1,
-                           day: parsed.day,
-                           time: parsed.time,
-                           recurring: due.isRecurring ?? false,
-                           order: dto.childOrder ?? 0)
+            var task = DueTask(id: dto.id,
+                               title: dto.content,
+                               note: dto.description ?? "",
+                               project: dto.projectId.flatMap { names[$0] } ?? "",
+                               labels: labels,
+                               priority: dto.priority ?? 1,
+                               day: parsed.day,
+                               time: parsed.time,
+                               recurring: due.isRecurring ?? false,
+                               order: dto.childOrder ?? 0)
+            task.dueRaw = due.datetime ?? due.date
+            task.dueString = due.string
+            task.dueLang = due.lang
+            task.dueTimezone = due.timezone
+            return task
         }
+    }
+
+    /// Fälligkeit einer einzelnen Aufgabe frisch lesen (zur Prüfung nach dem Verschieben).
+    private func due(of id: String) async throws -> TaskDTO.Due? {
+        let data = try await request("/tasks/\(Self.encode(id))")
+        guard let dto = try? Self.decoder.decode(TaskDTO.self, from: data) else { throw TodoistError.http(0) }
+        return dto.due
+    }
+
+    /// Setzt das Datum einer Aufgabe über die Sync-Schnittstelle (item_update).
+    /// Bei wiederkehrenden Aufgaben gehen Regeltext und Sprache unverändert mit,
+    /// damit nur dieses Vorkommen wandert und die Wiederholung bleibt.
+    private func setDue(_ task: DueTask, raw: String) async throws {
+        var due: [String: Any] = ["date": raw]
+        if task.recurring, let string = task.dueString, !string.isEmpty {
+            due["string"] = string
+            due["is_recurring"] = true
+            if let lang = task.dueLang { due["lang"] = lang }
+        }
+        if let zone = task.dueTimezone, raw.hasSuffix("Z") { due["timezone"] = zone }
+        let uuid = UUID().uuidString.lowercased()
+        let command: [String: Any] = ["type": "item_update",
+                                      "uuid": uuid,
+                                      "args": ["id": task.id, "due": due]]
+        let json = try JSONSerialization.data(withJSONObject: [command])
+        let form = "commands=" + Self.encode(String(decoding: json, as: UTF8.self))
+        let data = try await request("/sync", method: "POST", form: form)
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let status = object["sync_status"] as? [String: Any],
+              (status[uuid] as? String) == "ok" else { throw TodoistError.rejected }
+    }
+
+    /// Verschiebt auf `raw` („2026-12-14“, „2026-12-14T09:30:00“ oder mit „Z“).
+    /// Wiederkehrend: danach bei Todoist nachsehen; fehlt die Regel, alten Stand zurückschreiben.
+    func move(_ task: DueTask, to raw: String) async throws {
+        try await setDue(task, raw: raw)
+        guard task.recurring else { return }
+        let fresh = try await due(of: task.id)
+        let dateOK = (fresh?.datetime ?? fresh?.date)?.hasPrefix(String(raw.prefix(10))) == true
+        if fresh?.isRecurring == true && dateOK { return }
+        if let old = task.dueRaw { try? await setDue(task, raw: old) }
+        throw TodoistError.recurrenceLost
     }
 
     func close(_ id: String) async throws {
@@ -237,6 +313,9 @@ final class TodoistModel: ObservableObject {
     @Published private(set) var problem: String?
     /// Gerade abgehakt: bleiben bis zum nächsten Laden durchgestrichen stehen, mit „Rückgängig“.
     @Published private(set) var done: Set<String> = []
+    /// Gerade in die Zukunft verschoben: bleiben bis zum nächsten Laden blass stehen, mit „Rückgängig“.
+    /// Wert: die Aufgabe vor dem Verschieben und der neue Tag.
+    @Published private(set) var moved: [String: (before: DueTask, day: Date)] = [:]
 
     private static let cacheKey = "todoist.faellig.cache"
     private var loading = false
@@ -284,6 +363,7 @@ final class TodoistModel: ObservableObject {
             let fresh = try await TodoistClient(token: token).dueTasks()
             tasks = fresh
             done = []
+            moved = [:]
             updated = Date()
             problem = nil
             loaded = true
@@ -323,6 +403,70 @@ final class TodoistModel: ObservableObject {
         }
     }
 
+    /// Verschiebt auf `day`. `time`: Uhrzeit (Stunde, Minute) oder nil für ganztägig.
+    /// Gibt einen Fehlertext zurück oder nil.
+    func move(_ task: DueTask, to day: Date, time: DateComponents?) async -> String? {
+        guard let token = TodoistKeychain.read() else { return TodoistError.unauthorized.text }
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: day)
+        var moment: Date?
+        if let time {
+            moment = calendar.date(bySettingHour: time.hour ?? 0, minute: time.minute ?? 0, second: 0, of: start)
+        }
+        let raw = Self.raw(day: start, time: moment, fixedZone: task.dueRaw?.hasSuffix("Z") == true)
+        do {
+            try await TodoistClient(token: token).move(task, to: raw)
+        } catch {
+            return "Verschieben hat nicht geklappt. " + ((error as? TodoistError)?.text ?? "")
+        }
+        let today = calendar.startOfDay(for: Date())
+        let after = task.moved(day: start, time: moment, raw: raw)
+        if let index = tasks.firstIndex(where: { $0.id == task.id }) { tasks[index] = after }
+        if start > today {
+            moved[task.id] = (before: moved[task.id]?.before ?? task, day: start)
+        } else {
+            moved[task.id] = nil
+        }
+        problem = nil
+        return nil
+    }
+
+    /// Holt eine verschobene Aufgabe auf ihr altes Datum zurück.
+    func undoMove(_ task: DueTask) async {
+        guard let token = TodoistKeychain.read(), let entry = moved[task.id],
+              let old = entry.before.dueRaw else { return }
+        let current = tasks.first { $0.id == task.id } ?? task
+        do {
+            try await TodoistClient(token: token).move(current, to: old)
+            if let index = tasks.firstIndex(where: { $0.id == task.id }) { tasks[index] = entry.before }
+            moved[task.id] = nil
+            problem = nil
+        } catch {
+            problem = "Rückgängig hat nicht geklappt. " + ((error as? TodoistError)?.text ?? "")
+        }
+    }
+
+    /// Todoist-Datumstext: „2026-12-14“, „2026-12-14T09:30:00“ (Ortszeit, mitwandernd)
+    /// oder „2026-12-14T08:30:00Z“, wenn die Aufgabe eine feste Zeitzone hat.
+    static func raw(day: Date, time: Date?, fixedZone: Bool) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        guard let time else {
+            formatter.timeZone = .current
+            formatter.dateFormat = "yyyy-MM-dd"
+            return formatter.string(from: day)
+        }
+        if fixedZone {
+            formatter.timeZone = TimeZone(identifier: "UTC")
+            formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        } else {
+            formatter.timeZone = .current
+            formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        }
+        return formatter.string(from: time)
+    }
+
     /// Prüft den Schlüssel bei Todoist und speichert ihn erst dann. Gibt einen Fehlertext zurück oder nil.
     func saveToken(_ raw: String) async -> String? {
         let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -346,6 +490,7 @@ final class TodoistModel: ObservableObject {
         hasToken = false
         tasks = []
         done = []
+        moved = [:]
         updated = nil
         problem = nil
         loaded = false

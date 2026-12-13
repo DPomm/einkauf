@@ -19,7 +19,7 @@ struct FaelligCard: View {
     var body: some View {
         let all = todoist.sorted(today: today)
         let shown = expanded ? all : Array(all.prefix(Self.limit))
-        let open = all.filter { !todoist.done.contains($0.id) }.count
+        let open = all.filter { !todoist.done.contains($0.id) && todoist.moved[$0.id] == nil }.count
 
         InfoCard {
             CardLabel(text: todoist.hasToken && !all.isEmpty ? "Fällig · Todoist · \(open)" : "Fällig · Todoist")
@@ -52,7 +52,9 @@ struct FaelligCard: View {
                         TaskRow(task: task,
                                 today: today,
                                 done: todoist.done.contains(task.id),
+                                movedTo: todoist.moved[task.id]?.day,
                                 toggle: { toggle(task) },
+                                undoMove: { undoMove(task) },
                                 open: { detail = task })
                     }
                     if all.count > Self.limit {
@@ -88,6 +90,11 @@ struct FaelligCard: View {
         formatter.locale = Locale(identifier: "de_DE")
         formatter.dateFormat = Calendar.current.isDateInToday(updated) ? "HH:mm" : "d.M. HH:mm"
         return "\(problem) Stand: \(formatter.string(from: updated))"
+    }
+
+    private func undoMove(_ task: DueTask) {
+        UISelectionFeedbackGenerator().selectionChanged()
+        Task { await todoist.undoMove(task) }
     }
 
     private func toggle(_ task: DueTask) {
@@ -134,15 +141,64 @@ private func dueText(_ task: DueTask, today: Date) -> String? {
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
 }
 
+/// „Mo, 14.12.“ bzw. „morgen“ für verschobene Aufgaben.
+private func shortDay(_ day: Date, today: Date) -> String {
+    let calendar = Calendar.current
+    if let tomorrow = calendar.date(byAdding: .day, value: 1, to: today), calendar.isDate(day, inSameDayAs: tomorrow) {
+        return "morgen"
+    }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "de_DE")
+    formatter.dateFormat = "EE, d.M."
+    return formatter.string(from: day)
+}
+
 /// Eine Zeile: Kreis zum Abhaken, Titel, darunter fällig seit / Uhrzeit, rechts das Projekt.
+/// Verschoben: blass, „verschoben auf …“ und „Rückgängig“ bis zum nächsten Laden.
 struct TaskRow: View {
     let task: DueTask
     let today: Date
     let done: Bool
+    var movedTo: Date? = nil
     var toggle: () -> Void
+    var undoMove: () -> Void = {}
     var open: () -> Void
 
     var body: some View {
+        if let movedTo {
+            movedBody(movedTo)
+        } else {
+            normalBody
+        }
+    }
+
+    private func movedBody(_ day: Date) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            Image(systemName: "arrow.right.circle")
+                .font(.system(size: 20))
+                .foregroundStyle(Theme.faded)
+                .frame(width: 34, height: 44, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(task.title)
+                    .font(.system(size: 15))
+                    .foregroundStyle(Theme.faded)
+                    .lineLimit(2)
+                Text("verschoben auf " + shortDay(day, today: today))
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.muted)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Rückgängig", action: undoMove)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(Theme.green)
+                .buttonStyle(.plain)
+                .frame(minHeight: 44)
+        }
+        .padding(.vertical, 6)
+        .frame(minHeight: 44)
+    }
+
+    private var normalBody: some View {
         HStack(alignment: .center, spacing: 6) {
             Button(action: toggle) {
                 ZStack {
@@ -206,6 +262,55 @@ struct TaskDetailView: View {
     let today: Date
     @ObservedObject var todoist: TodoistModel
     @Environment(\.dismiss) private var dismiss
+    @State private var busy = false
+    @State private var moveError: String?
+
+    private func day(plus days: Int) -> Date {
+        Calendar.current.date(byAdding: .day, value: days, to: today) ?? today
+    }
+
+    /// Uhrzeit der Aufgabe (Stunde, Minute), falls sie eine hat – sie bleibt beim Verschieben.
+    private var keptTime: DateComponents? {
+        task.time.map { Calendar.current.dateComponents([.hour, .minute], from: $0) }
+    }
+
+    private func move(to target: Date, time: DateComponents?) {
+        guard !busy else { return }
+        busy = true
+        moveError = nil
+        Task {
+            let error = await todoist.move(task, to: target, time: time)
+            busy = false
+            if let error {
+                moveError = error
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            } else {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                dismiss()
+            }
+        }
+    }
+
+    private func moveButton(_ title: String, target: Date) -> some View {
+        Button {
+            move(to: target, time: keptTime)
+        } label: {
+            LabeledContent {
+                Text(dayLabel(target))
+                    .foregroundStyle(Theme.muted)
+            } label: {
+                Text(title).foregroundStyle(Theme.ink)
+            }
+        }
+        .disabled(busy)
+    }
+
+    private func dayLabel(_ day: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "de_DE")
+        formatter.dateFormat = "EE, d.M."
+        return formatter.string(from: day)
+    }
 
     private var dueLine: String {
         let formatter = DateFormatter()
@@ -246,6 +351,40 @@ struct TaskDetailView: View {
                     }
                 }
                 Section {
+                    if task.overdue(today: today) {
+                        moveButton("Heute", target: today)
+                    }
+                    moveButton("Morgen", target: day(plus: 1))
+                    moveButton("Nächste Woche", target: day(plus: 7))
+                    NavigationLink {
+                        MoveDatePicker(task: task, today: today, busy: busy) { target, time in
+                            move(to: target, time: time)
+                        }
+                    } label: {
+                        Text("Datum wählen").foregroundStyle(Theme.ink)
+                    }
+                    .disabled(busy)
+                    if busy {
+                        HStack {
+                            ProgressView()
+                            Text("Wird verschoben …").foregroundStyle(Theme.muted)
+                        }
+                    }
+                    if let moveError {
+                        Text(moveError)
+                            .font(.system(size: 14))
+                            .foregroundStyle(Theme.overdue)
+                    }
+                } header: {
+                    Text("Verschieben")
+                } footer: {
+                    if task.recurring {
+                        Text("Wiederkehrend: Verschoben wird nur dieses Mal, die Wiederholung bleibt.")
+                    } else if task.time != nil {
+                        Text("Die Uhrzeit bleibt erhalten.")
+                    }
+                }
+                Section {
                     Button {
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
                         Task { await todoist.complete(task) }
@@ -268,6 +407,77 @@ struct TaskDetailView: View {
         }
         .tint(Theme.ink)
         .preferredColorScheme(.light)
+    }
+}
+
+/// „Datum wählen“: Kalender, Uhrzeit an/aus (vorbelegt mit der bisherigen), dann verschieben.
+struct MoveDatePicker: View {
+    let task: DueTask
+    let today: Date
+    let busy: Bool
+    var move: (Date, DateComponents?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var date: Date
+    @State private var withTime: Bool
+    @State private var clock: Date
+
+    init(task: DueTask, today: Date, busy: Bool, move: @escaping (Date, DateComponents?) -> Void) {
+        self.task = task
+        self.today = today
+        self.busy = busy
+        self.move = move
+        let start = max(task.day, today)
+        _date = State(initialValue: Calendar.current.date(byAdding: .day, value: 1, to: start) ?? start)
+        _withTime = State(initialValue: task.time != nil)
+        let nine = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: today) ?? today
+        _clock = State(initialValue: task.time ?? nine)
+    }
+
+    private var label: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "de_DE")
+        formatter.dateFormat = "EE, d.M."
+        var text = formatter.string(from: date)
+        if withTime {
+            formatter.dateFormat = "HH:mm"
+            text += ", " + formatter.string(from: clock)
+        }
+        return text
+    }
+
+    var body: some View {
+        List {
+            Section {
+                DatePicker("Tag", selection: $date, in: today..., displayedComponents: .date)
+                    .datePickerStyle(.graphical)
+                    .environment(\.locale, Locale(identifier: "de_DE"))
+            }
+            Section {
+                Toggle("Mit Uhrzeit", isOn: $withTime)
+                if withTime {
+                    DatePicker("Uhrzeit", selection: $clock, displayedComponents: .hourAndMinute)
+                        .environment(\.locale, Locale(identifier: "de_DE"))
+                }
+            }
+            Section {
+                Button {
+                    let time = withTime ? Calendar.current.dateComponents([.hour, .minute], from: clock) : nil
+                    dismiss()
+                    move(Calendar.current.startOfDay(for: date), time)
+                } label: {
+                    Text("Verschieben auf \(label)")
+                        .fontWeight(.bold)
+                        .foregroundStyle(Theme.green)
+                }
+                .disabled(busy)
+            } footer: {
+                if task.recurring {
+                    Text("Nur dieses Mal. Die Wiederholung bleibt.")
+                }
+            }
+        }
+        .navigationTitle("Datum wählen")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
