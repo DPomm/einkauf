@@ -26,6 +26,12 @@ struct DueTask: Identifiable, Codable, Equatable {
     var dueString: String? = nil
     var dueLang: String? = nil
     var dueTimezone: String? = nil
+    /// Seit Build 15: Aufgabe ohne Datum (nur in der Liste „Für Claude“). `day` ist dann bedeutungslos.
+    var undated: Bool? = nil
+    /// Seit Build 15: Zeitpunkt des Anlegens, zum Sortieren der Liste „Für Claude“ (neueste oben).
+    var added: Date? = nil
+
+    var isUndated: Bool { undated == true }
 
     func overdue(today: Date) -> Bool { day < today }
 
@@ -37,7 +43,42 @@ struct DueTask: Identifiable, Codable, Equatable {
         copy.dueString = dueString
         copy.dueLang = dueLang
         copy.dueTimezone = dueTimezone
+        copy.added = added
         return copy
+    }
+
+    /// Dieselbe Aufgabe mit anderen Etiketten (z. B. nach „An Claude übergeben“).
+    func relabeled(_ newLabels: [String]) -> DueTask {
+        var copy = DueTask(id: id, title: title, note: note, project: project, labels: newLabels,
+                           priority: priority, day: day, time: time, recurring: recurring, order: order)
+        copy.dueRaw = dueRaw
+        copy.dueString = dueString
+        copy.dueLang = dueLang
+        copy.dueTimezone = dueTimezone
+        copy.undated = undated
+        copy.added = added
+        return copy
+    }
+}
+
+/// Ein Kommentar (in Todoist „Notiz“) an einer Aufgabe.
+struct TaskComment: Identifiable, Equatable {
+    let id: String
+    let text: String
+    let posted: Date?
+    let attachment: Attachment?
+
+    /// Anhang an einem Kommentar, z. B. ein PDF.
+    struct Attachment: Equatable {
+        let name: String
+        let type: String?
+        let url: URL
+        /// true: Datei (wird geladen und in der Vorschau gezeigt); false: Weblink (öffnet Safari).
+        let isFile: Bool
+
+        var isPDF: Bool {
+            type?.lowercased().contains("pdf") == true || name.lowercased().hasSuffix(".pdf")
+        }
     }
 }
 
@@ -61,6 +102,8 @@ struct NewTaskDraft {
     var projectId: String?
     /// Setzt das Etikett @für-claude.
     var forClaude: Bool
+    /// Seit Build 15: Kommentar, der gleich mit angelegt wird (leer = keiner).
+    var comment: String = ""
 }
 
 /// Todoist-Schlüssel im Schlüsselbund. Verlässt das iPhone nicht (kein iCloud-Abgleich).
@@ -106,6 +149,7 @@ enum TodoistError: Error {
     case network
     case rejected
     case recurrenceLost
+    case labelFailed
 
     var text: String {
         switch self {
@@ -114,6 +158,7 @@ enum TodoistError: Error {
         case .network: return "Keine Verbindung zu Todoist."
         case .rejected: return "Todoist hat die Änderung abgelehnt."
         case .recurrenceLost: return "Die Wiederholung wäre verloren gegangen. Nichts verschoben."
+        case .labelFailed: return "Kommentar gesendet, aber @für-claude wurde nicht gesetzt."
         }
     }
 }
@@ -139,6 +184,7 @@ struct TodoistClient {
         let priority: Int?
         let due: Due?
         let childOrder: Int?
+        let addedAt: String?
 
         struct Due: Decodable {
             let date: String
@@ -147,6 +193,22 @@ struct TodoistClient {
             let string: String?
             let lang: String?
             let timezone: String?
+        }
+    }
+
+    private struct CommentDTO: Decodable {
+        let id: String
+        let content: String?
+        let postedAt: String?
+        let isDeleted: Bool?
+        let fileAttachment: FileDTO?
+
+        struct FileDTO: Decodable {
+            let fileName: String?
+            let fileType: String?
+            let fileUrl: String?
+            let url: String?
+            let resourceType: String?
         }
     }
 
@@ -238,12 +300,16 @@ struct TodoistClient {
         _ = try await request("/projects", query: "limit=1")
     }
 
-    /// Heute und überfällig, ohne die verborgenen Etiketten; dazu alle Projekte.
-    func dueTasks() async throws -> (tasks: [DueTask], projects: [TodoistProject]) {
+    /// Heute und überfällig, ohne die verborgenen Etiketten; dazu alle Projekte
+    /// und (seit Build 15) alle offenen Aufgaben mit @für-claude, auch ohne Datum.
+    /// `claude` ist nil, wenn nur diese Abfrage nicht geklappt hat – „Fällig“ kommt trotzdem.
+    func dueTasks() async throws -> (tasks: [DueTask], projects: [TodoistProject], claude: [DueTask]?) {
         async let tasksCall: [TaskDTO] = all("/tasks/filter",
                                              query: "query=" + Self.encode("today | overdue") + "&lang=en&limit=200")
         async let projectsCall: [ProjectDTO] = all("/projects", query: "limit=200")
+        async let claudeCall: [TaskDTO]? = claudeDTOs()
         let (tasks, projects) = try await (tasksCall, projectsCall)
+        let claudeRaw = await claudeCall
 
         let ordered = Self.ordered(projects)
         var names: [String: String] = [:]
@@ -253,7 +319,24 @@ struct TodoistClient {
             guard let task = Self.makeTask(dto, names: names), !Self.isHidden(task) else { return nil }
             return task
         }
-        return (list, ordered)
+        let claude: [DueTask]? = claudeRaw.map { dtos in
+            dtos.compactMap { Self.makeTask($0, names: names, allowUndated: true) }
+                .filter { Self.isForClaude($0.labels) }
+                .sorted { ($0.added ?? .distantPast) > ($1.added ?? .distantPast) }
+        }
+        return (list, ordered, claude)
+    }
+
+    /// Offene Aufgaben mit @für-claude. Die Etiketten werden zusätzlich hier geprüft,
+    /// falls Todoist den Filter anders auslegt.
+    private func claudeDTOs() async -> [TaskDTO]? {
+        try? await all("/tasks", query: "label=" + Self.encode(Self.claudeLabel) + "&limit=200")
+    }
+
+    static let claudeLabel = "für-claude"
+
+    static func isForClaude(_ labels: [String]) -> Bool {
+        labels.contains { normalized($0) == normalized(claudeLabel) }
     }
 
     /// Nur die Projekte (für „Neue Aufgabe“, falls noch keine geladen sind).
@@ -266,9 +349,24 @@ struct TodoistClient {
         return task.labels.contains { hidden.contains(normalized($0)) }
     }
 
-    /// Aufgabe aus Todoist in die Form für „Fällig“. nil ohne Datum.
-    private static func makeTask(_ dto: TaskDTO, names: [String: String]) -> DueTask? {
-        guard let due = dto.due, let parsed = parseDue(due.datetime ?? due.date) else { return nil }
+    /// Aufgabe aus Todoist in die Form für „Fällig“. nil ohne Datum, außer mit `allowUndated`.
+    private static func makeTask(_ dto: TaskDTO, names: [String: String], allowUndated: Bool = false) -> DueTask? {
+        guard let due = dto.due, let parsed = parseDue(due.datetime ?? due.date) else {
+            guard allowUndated else { return nil }
+            var task = DueTask(id: dto.id,
+                               title: dto.content,
+                               note: dto.description ?? "",
+                               project: dto.projectId.flatMap { names[$0] } ?? "",
+                               labels: dto.labels ?? [],
+                               priority: dto.priority ?? 1,
+                               day: .distantFuture,
+                               time: nil,
+                               recurring: false,
+                               order: dto.childOrder ?? 0)
+            task.undated = true
+            task.added = dto.addedAt.flatMap(parseStamp)
+            return task
+        }
         var task = DueTask(id: dto.id,
                            title: dto.content,
                            note: dto.description ?? "",
@@ -283,34 +381,129 @@ struct TodoistClient {
         task.dueString = due.string
         task.dueLang = due.lang
         task.dueTimezone = due.timezone
+        task.added = dto.addedAt.flatMap(parseStamp)
         return task
     }
 
-    /// Legt eine Aufgabe über die Sync-Schnittstelle an (item_add).
-    /// `uuid` bleibt bei einem Wiederholungsversuch gleich: Todoist führt denselben Befehl nur einmal aus,
-    /// so entsteht nach einem Netzfehler keine doppelte Aufgabe.
-    /// Gibt die neue Aufgabe zurück, wenn sie ein Datum hat und sich nachlesen lässt.
-    func add(_ draft: NewTaskDraft, raw: String?, uuid: String, names: [String: String]) async throws -> DueTask? {
+    /// Zeitstempel wie „2026-12-14T10:44:12.123456Z“ (mit oder ohne Bruchteile).
+    static func parseStamp(_ text: String) -> Date? {
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFraction.date(from: text) { return date }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        if let date = plain.date(from: text) { return date }
+        // Ohne Zeitzone: als UTC lesen.
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return formatter.date(from: String(text.prefix(19)))
+    }
+
+    /// Legt eine Aufgabe über die Sync-Schnittstelle an (item_add), auf Wunsch mit Kommentar (note_add).
+    /// `uuid` und `noteUuid` bleiben bei einem Wiederholungsversuch gleich: Todoist führt denselben Befehl
+    /// nur einmal aus, so entsteht nach einem Netzfehler weder eine doppelte Aufgabe noch ein doppelter Kommentar.
+    /// Gibt die neue Aufgabe zurück (falls sie sich nachlesen lässt) und ob der Kommentar fehlt.
+    func add(_ draft: NewTaskDraft, raw: String?, uuid: String, noteUuid: String,
+             names: [String: String]) async throws -> (task: DueTask?, commentFailed: Bool) {
         let tempId = "neu-" + uuid
         var args: [String: Any] = ["content": draft.title]
         let note = draft.note.trimmingCharacters(in: .whitespacesAndNewlines)
         if !note.isEmpty { args["description"] = note }
         if let project = draft.projectId { args["project_id"] = project }
-        if draft.forClaude { args["labels"] = ["für-claude"] }
+        if draft.forClaude { args["labels"] = [Self.claudeLabel] }
         if let raw { args["due"] = ["date": raw] }
-        let command: [String: Any] = ["type": "item_add", "uuid": uuid, "temp_id": tempId, "args": args]
-        let json = try JSONSerialization.data(withJSONObject: [command])
-        let form = "commands=" + Self.encode(String(decoding: json, as: UTF8.self))
-        let data = try await request("/sync", method: "POST", form: form)
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let status = object["sync_status"] as? [String: Any],
-              (status[uuid] as? String) == "ok" else { throw TodoistError.rejected }
-        guard raw != nil,
-              let mapping = object["temp_id_mapping"] as? [String: Any],
+        var commands: [[String: Any]] = [["type": "item_add", "uuid": uuid, "temp_id": tempId, "args": args]]
+        let comment = draft.comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !comment.isEmpty {
+            commands.append(["type": "note_add", "uuid": noteUuid, "temp_id": "notiz-" + noteUuid,
+                             "args": ["item_id": tempId, "content": comment]])
+        }
+        let object = try await sync(commands)
+        let status = object["sync_status"] as? [String: Any]
+        guard (status?[uuid] as? String) == "ok" else { throw TodoistError.rejected }
+        let commentFailed = !comment.isEmpty && (status?[noteUuid] as? String) != "ok"
+        guard let mapping = object["temp_id_mapping"] as? [String: Any],
               let id = mapping[tempId] as? String,
               let fresh = try? await request("/tasks/\(Self.encode(id))"),
-              let dto = try? Self.decoder.decode(TaskDTO.self, from: fresh) else { return nil }
-        return Self.makeTask(dto, names: names)
+              let dto = try? Self.decoder.decode(TaskDTO.self, from: fresh) else { return (nil, commentFailed) }
+        return (Self.makeTask(dto, names: names, allowUndated: true), commentFailed)
+    }
+
+    /// Schickt Befehle an die Sync-Schnittstelle und gibt die Antwort zurück.
+    private func sync(_ commands: [[String: Any]]) async throws -> [String: Any] {
+        let json = try JSONSerialization.data(withJSONObject: commands)
+        let form = "commands=" + Self.encode(String(decoding: json, as: UTF8.self))
+        let data = try await request("/sync", method: "POST", form: form)
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw TodoistError.rejected
+        }
+        return object
+    }
+
+    /// Alle Kommentare einer Aufgabe, älteste zuerst.
+    func comments(of taskId: String) async throws -> [TaskComment] {
+        let dtos: [CommentDTO] = try await all("/comments", query: "task_id=" + Self.encode(taskId) + "&limit=100")
+        return dtos.compactMap { dto -> TaskComment? in
+            if dto.isDeleted == true { return nil }
+            var attachment: TaskComment.Attachment?
+            if let file = dto.fileAttachment, let link = file.fileUrl ?? file.url, let url = URL(string: link) {
+                let isFile = file.fileUrl != nil && file.resourceType != "url"
+                let name = file.fileName ?? url.lastPathComponent
+                attachment = .init(name: name.isEmpty ? "Anhang" : name, type: file.fileType, url: url, isFile: isFile)
+            }
+            let text = dto.content ?? ""
+            if text.isEmpty && attachment == nil { return nil }
+            return TaskComment(id: dto.id, text: text, posted: dto.postedAt.flatMap(Self.parseStamp),
+                               attachment: attachment)
+        }
+        .sorted { ($0.posted ?? .distantPast) < ($1.posted ?? .distantPast) }
+    }
+
+    /// Schreibt einen Kommentar (note_add). Mit `labels` werden die Etiketten der Aufgabe im selben Zug
+    /// ersetzt (item_update), z. B. um @für-claude zu setzen. Feste Kennungen wie beim Anlegen.
+    func addComment(to taskId: String, text: String, uuid: String,
+                    labels: [String]?, labelUuid: String) async throws -> TaskComment {
+        let tempId = "notiz-" + uuid
+        var commands: [[String: Any]] = [["type": "note_add", "uuid": uuid, "temp_id": tempId,
+                                          "args": ["item_id": taskId, "content": text]]]
+        if let labels {
+            commands.append(["type": "item_update", "uuid": labelUuid, "args": ["id": taskId, "labels": labels]])
+        }
+        let object = try await sync(commands)
+        let status = object["sync_status"] as? [String: Any]
+        guard (status?[uuid] as? String) == "ok" else { throw TodoistError.rejected }
+        if labels != nil, (status?[labelUuid] as? String) != "ok" { throw TodoistError.labelFailed }
+        let id = (object["temp_id_mapping"] as? [String: Any])?[tempId] as? String ?? tempId
+        return TaskComment(id: id, text: text, posted: Date(), attachment: nil)
+    }
+
+    /// Lädt einen Anhang in einen Zwischenordner, damit die Vorschau ihn zeigen kann.
+    /// Den Schlüssel bekommen nur Adressen von Todoist.
+    func download(_ attachment: TaskComment.Attachment) async throws -> URL {
+        var request = URLRequest(url: attachment.url, timeoutInterval: 60)
+        if let host = attachment.url.host?.lowercased(), host == "todoist.com" || host.hasSuffix(".todoist.com") {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            throw TodoistError.network
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 401 || code == 403 { throw TodoistError.unauthorized }
+        guard (200..<300).contains(code) else { throw TodoistError.http(code) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Anhaenge", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var name = attachment.name.replacingOccurrences(of: "/", with: "-")
+        if attachment.isPDF && !name.lowercased().hasSuffix(".pdf") { name += ".pdf" }
+        let file = folder.appendingPathComponent(name)
+        try data.write(to: file)
+        return file
     }
 
     /// Fälligkeit einer einzelnen Aufgabe frisch lesen (zur Prüfung nach dem Verschieben).
@@ -404,6 +597,8 @@ final class TodoistModel: ObservableObject {
     @Published private(set) var moved: [String: (before: DueTask, day: Date)] = [:]
     /// Projekte für „Neue Aufgabe“ (Inbox zuerst, wie in Todoist).
     @Published private(set) var projects: [TodoistProject] = []
+    /// Offene Aufgaben mit @für-claude (auch ohne Datum), neueste oben. „Fällig“ blendet sie aus.
+    @Published private(set) var claudeTasks: [DueTask] = []
     /// Kurze Bestätigung nach „Neue Aufgabe“, z. B. „Angelegt für Mo, 14.12. · Inbox“.
     @Published private(set) var notice: String?
     private var noticeTask: Task<Void, Never>?
@@ -416,6 +611,8 @@ final class TodoistModel: ObservableObject {
         let date: Date
         /// Optional, damit der gespeicherte Stand aus Build 12/13 lesbar bleibt.
         var projects: [TodoistProject]? = nil
+        /// Seit Build 15.
+        var claude: [DueTask]? = nil
     }
 
     init() {
@@ -424,12 +621,13 @@ final class TodoistModel: ObservableObject {
             tasks = cache.tasks
             updated = cache.date
             projects = cache.projects ?? []
+            claudeTasks = cache.claude ?? []
             loaded = true
         }
     }
 
     private func saveCache(date: Date) {
-        if let data = try? JSONEncoder().encode(Cache(tasks: tasks, date: date, projects: projects)) {
+        if let data = try? JSONEncoder().encode(Cache(tasks: tasks, date: date, projects: projects, claude: claudeTasks)) {
             UserDefaults.standard.set(data, forKey: Self.cacheKey)
         }
     }
@@ -463,6 +661,7 @@ final class TodoistModel: ObservableObject {
             let fresh = try await TodoistClient(token: token).dueTasks()
             tasks = fresh.tasks
             projects = fresh.projects
+            if let claude = fresh.claude { claudeTasks = claude }
             done = []
             moved = [:]
             updated = Date()
@@ -575,7 +774,7 @@ final class TodoistModel: ObservableObject {
 
     /// Legt eine Aufgabe an. Wirft den Fehler weiter, damit die Eingabe stehen bleibt.
     /// Fällt sie auf heute oder früher und ist nicht verborgen, erscheint sie sofort unter „Fällig“.
-    func create(_ draft: NewTaskDraft, uuid: String) async throws {
+    func create(_ draft: NewTaskDraft, uuid: String, noteUuid: String) async throws {
         guard let token = TodoistKeychain.read() else { throw TodoistError.unauthorized }
         let calendar = Calendar.current
         var raw: String?
@@ -589,11 +788,18 @@ final class TodoistModel: ObservableObject {
         }
         var names: [String: String] = [:]
         for project in projects { names[project.id] = project.name }
-        let created = try await TodoistClient(token: token).add(draft, raw: raw, uuid: uuid, names: names)
+        let result = try await TodoistClient(token: token).add(draft, raw: raw, uuid: uuid, noteUuid: noteUuid,
+                                                               names: names)
+        let created = result.task
 
         let today = calendar.startOfDay(for: Date())
-        if let created, created.day <= today, !TodoistClient.isHidden(created),
-           !tasks.contains(where: { $0.id == created.id }) {
+        if let created, TodoistClient.isForClaude(created.labels) {
+            if !claudeTasks.contains(where: { $0.id == created.id }) {
+                claudeTasks.insert(created, at: 0)
+                saveCache(date: updated ?? Date())
+            }
+        } else if let created, !created.isUndated, created.day <= today, !TodoistClient.isHidden(created),
+                  !tasks.contains(where: { $0.id == created.id }) {
             tasks.append(created)
             saveCache(date: updated ?? Date())
         }
@@ -617,7 +823,43 @@ final class TodoistModel: ObservableObject {
                 when += String(format: ", %02d:%02d", time.hour ?? 0, time.minute ?? 0)
             }
         }
-        showNotice(draft.forClaude ? "An Claude übergeben · \(project)" : "Angelegt \(when) · \(project)")
+        var text = draft.forClaude ? "An Claude übergeben · \(project)" : "Angelegt \(when) · \(project)"
+        if result.commentFailed { text += " · Kommentar fehlt" }
+        showNotice(text)
+    }
+
+    /// Kommentare einer Aufgabe frisch von Todoist.
+    func comments(for task: DueTask) async throws -> [TaskComment] {
+        guard let token = TodoistKeychain.read() else { throw TodoistError.unauthorized }
+        return try await TodoistClient(token: token).comments(of: task.id)
+    }
+
+    /// Schreibt einen Kommentar. Mit `handOver` wird zugleich @für-claude gesetzt; die Aufgabe wandert
+    /// dann aus „Fällig“ in die Liste „Für Claude“. Wirft den Fehler weiter, damit der Text stehen bleibt.
+    func sendComment(_ text: String, to task: DueTask, handOver: Bool,
+                     uuid: String, labelUuid: String) async throws -> TaskComment {
+        guard let token = TodoistKeychain.read() else { throw TodoistError.unauthorized }
+        let current = tasks.first { $0.id == task.id } ?? claudeTasks.first { $0.id == task.id } ?? task
+        var newLabels: [String]?
+        if handOver && !TodoistClient.isForClaude(current.labels) {
+            newLabels = current.labels + [TodoistClient.claudeLabel]
+        }
+        let comment = try await TodoistClient(token: token).addComment(to: task.id, text: text, uuid: uuid,
+                                                                      labels: newLabels, labelUuid: labelUuid)
+        if let newLabels {
+            let after = current.relabeled(newLabels)
+            tasks.removeAll { $0.id == task.id }
+            if !claudeTasks.contains(where: { $0.id == task.id }) { claudeTasks.insert(after, at: 0) }
+            saveCache(date: updated ?? Date())
+        }
+        problem = nil
+        return comment
+    }
+
+    /// Lädt einen Anhang für die Vorschau.
+    func download(_ attachment: TaskComment.Attachment) async throws -> URL {
+        guard let token = TodoistKeychain.read() else { throw TodoistError.unauthorized }
+        return try await TodoistClient(token: token).download(attachment)
     }
 
     private func showNotice(_ text: String) {
@@ -655,6 +897,7 @@ final class TodoistModel: ObservableObject {
         done = []
         moved = [:]
         projects = []
+        claudeTasks = []
         notice = nil
         updated = nil
         problem = nil

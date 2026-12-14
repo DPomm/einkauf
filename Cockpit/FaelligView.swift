@@ -1,18 +1,28 @@
 import SwiftUI
 import UIKit
+import QuickLook
 
 extension Theme {
     /// Warmes Rot für „überfällig“ und P1.
     static let overdue = Color(red: 0xC0 / 255, green: 0x4B / 255, blue: 0x3A / 255)
 }
 
+/// Welche Aufgabe die Aufgabenansicht zeigt und ob sie aus der Liste „Für Claude“ kommt.
+private struct DetailItem: Identifiable {
+    let task: DueTask
+    let forClaude: Bool
+    var id: String { task.id }
+}
+
 /// Karte „Fällig“ auf Heute: Todoist heute und überfällig, abhaken mit Rückgängig.
+/// Darunter einklappbar „Für Claude“: alle offenen Aufgaben mit @für-claude.
 struct FaelligCard: View {
     @ObservedObject var todoist: TodoistModel
     let today: Date
     var openSettings: () -> Void
     @State private var expanded = false
-    @State private var detail: DueTask?
+    @State private var claudeExpanded = false
+    @State private var detail: DetailItem?
     @State private var adding = false
 
     private static let limit = 8
@@ -82,7 +92,7 @@ struct FaelligCard: View {
                                 movedTo: todoist.moved[task.id]?.day,
                                 toggle: { toggle(task) },
                                 undoMove: { undoMove(task) },
-                                open: { detail = task })
+                                open: { detail = DetailItem(task: task, forClaude: false) })
                     }
                     if all.count > Self.limit {
                         Button {
@@ -99,6 +109,9 @@ struct FaelligCard: View {
                 }
                 .padding(.top, 4)
             }
+            if todoist.hasToken && todoist.loaded && !todoist.claudeTasks.isEmpty {
+                claudeSection
+            }
             if todoist.hasToken, let problem = todoist.problem {
                 Text(problemText(problem))
                     .font(.system(size: 12))
@@ -106,13 +119,73 @@ struct FaelligCard: View {
                     .padding(.top, 6)
             }
         }
-        .sheet(item: $detail) { task in
-            TaskDetailView(task: task, today: today, todoist: todoist)
+        .sheet(item: $detail) { item in
+            TaskDetailView(task: item.task, today: today, todoist: todoist, allowMove: !item.forClaude)
         }
         .sheet(isPresented: $adding) {
             NewTaskView(todoist: todoist, today: today)
         }
         .animation(.easeInOut(duration: 0.2), value: todoist.notice)
+    }
+
+    /// „Für Claude · N“: eingeklappt eine Zeile, aufgeklappt die Aufgaben (neueste oben).
+    private var claudeSection: some View {
+        let list = todoist.claudeTasks
+        let open = list.filter { !todoist.done.contains($0.id) }.count
+        return VStack(alignment: .leading, spacing: 0) {
+            Divider().padding(.top, 6)
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                withAnimation(.easeInOut(duration: 0.2)) { claudeExpanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "paperplane")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 26, alignment: .leading)
+                    Text("Für Claude · \(open)")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(Theme.ink)
+                    Spacer()
+                    Image(systemName: claudeExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(Theme.muted)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(claudeExpanded ? "Für Claude zuklappen" : "Für Claude aufklappen")
+            if claudeExpanded {
+                ForEach(list) { task in
+                    TaskRow(task: task,
+                            today: today,
+                            done: todoist.done.contains(task.id),
+                            subtitle: claudeSubtitle(task),
+                            toggle: { toggle(task) },
+                            open: { detail = DetailItem(task: task, forClaude: true) })
+                }
+            }
+        }
+    }
+
+    /// „ohne Datum“, „heute“, „seit Mo, 7.12.“ oder „Mi, 16.12.“, dazu ggf. die Uhrzeit.
+    private func claudeSubtitle(_ task: DueTask) -> String {
+        if task.isUndated { return "ohne Datum" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "de_DE")
+        var text: String
+        if task.day == today {
+            text = "heute"
+        } else {
+            formatter.dateFormat = "EE, d.M."
+            text = (task.overdue(today: today) ? "seit " : "") + formatter.string(from: task.day)
+        }
+        if let time = task.time {
+            formatter.dateFormat = "HH:mm"
+            text += ", " + formatter.string(from: time)
+        }
+        return text
     }
 
     private func problemText(_ problem: String) -> String {
@@ -191,6 +264,8 @@ struct TaskRow: View {
     let today: Date
     let done: Bool
     var movedTo: Date? = nil
+    /// Eigene zweite Zeile (Liste „Für Claude“); sonst „gestern“ / Uhrzeit wie bei „Fällig“.
+    var subtitle: String? = nil
     var toggle: () -> Void
     var undoMove: () -> Void = {}
     var open: () -> Void
@@ -257,7 +332,7 @@ struct TaskRow: View {
                         .strikethrough(done)
                         .foregroundStyle(done ? Theme.faded : Theme.ink)
                         .lineLimit(2)
-                    if !done, let sub = dueText(task, today: today) {
+                    if !done, let sub = subtitle ?? dueText(task, today: today) {
                         Text(sub)
                             .font(.system(size: 12, weight: task.overdue(today: today) ? .semibold : .regular))
                             .foregroundStyle(task.overdue(today: today) ? Theme.overdue : Theme.muted)
@@ -292,9 +367,35 @@ struct TaskDetailView: View {
     let task: DueTask
     let today: Date
     @ObservedObject var todoist: TodoistModel
+    /// false in der Liste „Für Claude“: dort gibt es kein Verschieben.
+    var allowMove: Bool = true
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var busy = false
     @State private var moveError: String?
+
+    // Kommentare
+    @FocusState private var commentFocused: Bool
+    @State private var comments: [TaskComment] = []
+    @State private var commentsLoaded = false
+    @State private var commentsError: String?
+    @State private var draft = ""
+    @State private var handOver = false
+    @State private var sending = false
+    @State private var sendError: String?
+    @State private var handedOver = false
+    /// Bleiben nach einem Netzfehler gleich, damit Todoist den Kommentar nur einmal anlegt.
+    @State private var commentId = UUID().uuidString.lowercased()
+    @State private var labelId = UUID().uuidString.lowercased()
+    @State private var confirmDiscard = false
+
+    // Anhänge
+    @State private var preview: URL?
+    @State private var opening: String?
+    @State private var openError: String?
+
+    private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isWithClaude: Bool { handedOver || TodoistClient.isForClaude(task.labels) }
 
     private func day(plus days: Int) -> Date {
         Calendar.current.date(byAdding: .day, value: days, to: today) ?? today
@@ -344,6 +445,7 @@ struct TaskDetailView: View {
     }
 
     private var dueLine: String {
+        if task.isUndated { return "ohne Datum" }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "de_DE")
         formatter.dateFormat = "EEEE, d. MMMM"
@@ -354,6 +456,229 @@ struct TaskDetailView: View {
         }
         if task.recurring { text += " · wiederkehrend" }
         return text
+    }
+
+    private var shownLabels: [String] {
+        var labels = task.labels
+        if handedOver && !TodoistClient.isForClaude(labels) { labels.append(TodoistClient.claudeLabel) }
+        return labels
+    }
+
+    // MARK: Kommentare
+
+    private func loadComments() async {
+        do {
+            comments = try await todoist.comments(for: task)
+            commentsError = nil
+        } catch {
+            commentsError = "Kommentare nicht geladen. " + ((error as? TodoistError)?.text ?? TodoistError.network.text)
+        }
+        commentsLoaded = true
+    }
+
+    private func send() {
+        let text = trimmedDraft
+        guard !sending, !text.isEmpty else { return }
+        sending = true
+        sendError = nil
+        commentFocused = false
+        let wantsHandOver = handOver && !isWithClaude
+        Task {
+            do {
+                let comment = try await todoist.sendComment(text, to: task, handOver: wantsHandOver,
+                                                            uuid: commentId, labelUuid: labelId)
+                comments.append(comment)
+                if wantsHandOver { handedOver = true }
+                finishSend()
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            } catch let failure as TodoistError where failure == .labelFailed {
+                // Der Kommentar ist angekommen, nur das Etikett nicht.
+                finishSend()
+                sendError = failure.text
+                await loadComments()
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            } catch let failure as TodoistError {
+                // Nur nach einem Netzfehler dieselben Kennungen behalten (vielleicht kam der Befehl doch an).
+                if failure != .network { newIds() }
+                sendError = failure.text + " Nichts gesendet."
+                sending = false
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            } catch {
+                sendError = TodoistError.network.text + " Nichts gesendet."
+                sending = false
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            }
+        }
+    }
+
+    private func finishSend() {
+        draft = ""
+        handOver = false
+        sending = false
+        newIds()
+    }
+
+    private func newIds() {
+        commentId = UUID().uuidString.lowercased()
+        labelId = UUID().uuidString.lowercased()
+    }
+
+    private func open(_ attachment: TaskComment.Attachment, of comment: TaskComment) {
+        guard attachment.isFile else {
+            openURL(attachment.url)
+            return
+        }
+        guard opening == nil else { return }
+        opening = comment.id
+        openError = nil
+        Task {
+            do {
+                preview = try await todoist.download(attachment)
+            } catch {
+                openError = "Anhang nicht geladen. " + ((error as? TodoistError)?.text ?? TodoistError.network.text)
+            }
+            opening = nil
+        }
+    }
+
+    private func stamp(_ date: Date?) -> String? {
+        guard let date else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "de_DE")
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) {
+            formatter.dateFormat = "'heute,' HH:mm"
+        } else if calendar.isDateInYesterday(date) {
+            formatter.dateFormat = "'gestern,' HH:mm"
+        } else if calendar.isDate(date, equalTo: Date(), toGranularity: .year) {
+            formatter.dateFormat = "EE, d.M., HH:mm"
+        } else {
+            formatter.dateFormat = "d.M.yyyy, HH:mm"
+        }
+        return formatter.string(from: date)
+    }
+
+    /// Kommentartext mit Markdown (fett, Links), sonst schlicht.
+    private func rendered(_ text: String) -> Text {
+        if let attributed = try? AttributedString(
+            markdown: text,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+            return Text(attributed)
+        }
+        return Text(text)
+    }
+
+    private func commentRow(_ comment: TaskComment) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !comment.text.isEmpty {
+                rendered(comment.text)
+                    .font(.system(size: 15))
+                    .foregroundStyle(Theme.ink)
+                    .textSelection(.enabled)
+            }
+            if let attachment = comment.attachment {
+                Button {
+                    open(attachment, of: comment)
+                } label: {
+                    HStack(spacing: 6) {
+                        if opening == comment.id {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: attachment.isPDF ? "doc.richtext"
+                                  : (attachment.isFile ? "paperclip" : "link"))
+                        }
+                        Text(attachment.name)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.green)
+                    .frame(minHeight: 32, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(opening != nil)
+                .accessibilityLabel("Anhang öffnen: \(attachment.name)")
+            }
+            if let when = stamp(comment.posted) {
+                Text(when)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.muted)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private var commentsSection: some View {
+        Section {
+            if !commentsLoaded && comments.isEmpty {
+                HStack {
+                    ProgressView()
+                    Text("Kommentare werden geladen …").foregroundStyle(Theme.muted)
+                }
+            } else if comments.isEmpty && commentsError == nil {
+                Text("Noch keine Kommentare.")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Theme.muted)
+            }
+            ForEach(comments) { comment in
+                commentRow(comment)
+            }
+            if let commentsError {
+                Text(commentsError)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.overdue)
+            }
+            if let openError {
+                Text(openError)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.overdue)
+            }
+            TextField("Kommentar schreiben", text: $draft, axis: .vertical)
+                .font(.system(size: 15))
+                .lineLimit(2...8)
+                .focused($commentFocused)
+                .disabled(sending)
+            if !isWithClaude {
+                Toggle(isOn: $handOver) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("An Claude übergeben").foregroundStyle(Theme.ink)
+                        Text("setzt @für-claude").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                    }
+                }
+                .tint(Theme.green)
+                .disabled(sending)
+            }
+            Button(action: send) {
+                HStack {
+                    if sending {
+                        ProgressView()
+                        Text("Wird gesendet …").foregroundStyle(Theme.muted)
+                    } else {
+                        Label("Senden", systemImage: "arrow.up.circle.fill")
+                            .fontWeight(.bold)
+                            .foregroundStyle(trimmedDraft.isEmpty ? Theme.faded : Theme.green)
+                    }
+                }
+            }
+            .disabled(sending || trimmedDraft.isEmpty)
+            if let sendError {
+                Text(sendError)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.overdue)
+            }
+        } header: {
+            Text(comments.isEmpty ? "Kommentare" : "Kommentare · \(comments.count)")
+        } footer: {
+            if isWithClaude {
+                Text("Bei Claude (@für-claude). Diktieren: Mikrofon auf der Tastatur.")
+            } else if handOver {
+                Text("Die Aufgabe geht an den Heim-PC-Claude und erscheint dann unter „Für Claude“ statt unter „Fällig“.")
+            } else {
+                Text("Diktieren: Mikrofon auf der Tastatur.")
+            }
+        }
     }
 
     var body: some View {
@@ -377,42 +702,45 @@ struct TaskDetailView: View {
                         LabeledContent("Projekt", value: task.project)
                     }
                     LabeledContent("Priorität", value: "P\(5 - min(max(task.priority, 1), 4))")
-                    if !task.labels.isEmpty {
-                        LabeledContent("Etiketten", value: task.labels.map { "@" + $0 }.joined(separator: " "))
+                    if !shownLabels.isEmpty {
+                        LabeledContent("Etiketten", value: shownLabels.map { "@" + $0 }.joined(separator: " "))
                     }
                 }
-                Section {
-                    if task.overdue(today: today) {
-                        moveButton("Heute", target: today)
-                    }
-                    moveButton("Morgen", target: day(plus: 1))
-                    moveButton("Nächste Woche", target: day(plus: 7))
-                    NavigationLink {
-                        MoveDatePicker(task: task, today: today, busy: busy) { target, time in
-                            move(to: target, time: time)
+                commentsSection
+                if allowMove && !handedOver {
+                    Section {
+                        if task.overdue(today: today) {
+                            moveButton("Heute", target: today)
                         }
-                    } label: {
-                        Text("Datum wählen").foregroundStyle(Theme.ink)
-                    }
-                    .disabled(busy)
-                    if busy {
-                        HStack {
-                            ProgressView()
-                            Text("Wird verschoben …").foregroundStyle(Theme.muted)
+                        moveButton("Morgen", target: day(plus: 1))
+                        moveButton("Nächste Woche", target: day(plus: 7))
+                        NavigationLink {
+                            MoveDatePicker(task: task, today: today, busy: busy) { target, time in
+                                move(to: target, time: time)
+                            }
+                        } label: {
+                            Text("Datum wählen").foregroundStyle(Theme.ink)
                         }
-                    }
-                    if let moveError {
-                        Text(moveError)
-                            .font(.system(size: 14))
-                            .foregroundStyle(Theme.overdue)
-                    }
-                } header: {
-                    Text("Verschieben")
-                } footer: {
-                    if task.recurring {
-                        Text("Wiederkehrend: Verschoben wird nur dieses Mal, die Wiederholung bleibt.")
-                    } else if task.time != nil {
-                        Text("Die Uhrzeit bleibt erhalten.")
+                        .disabled(busy)
+                        if busy {
+                            HStack {
+                                ProgressView()
+                                Text("Wird verschoben …").foregroundStyle(Theme.muted)
+                            }
+                        }
+                        if let moveError {
+                            Text(moveError)
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.overdue)
+                        }
+                    } header: {
+                        Text("Verschieben")
+                    } footer: {
+                        if task.recurring {
+                            Text("Wiederkehrend: Verschoben wird nur dieses Mal, die Wiederholung bleibt.")
+                        } else if task.time != nil {
+                            Text("Die Uhrzeit bleibt erhalten.")
+                        }
                     }
                 }
                 Section {
@@ -425,19 +753,37 @@ struct TaskDetailView: View {
                             .fontWeight(.bold)
                             .foregroundStyle(Theme.green)
                     }
+                    .disabled(sending)
                 }
             }
             .navigationTitle("Aufgabe")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Fertig") { dismiss() }
-                        .fontWeight(.bold)
+                    Button("Fertig") {
+                        if trimmedDraft.isEmpty && !sending {
+                            dismiss()
+                        } else {
+                            confirmDiscard = true
+                        }
+                    }
+                    .fontWeight(.bold)
                 }
             }
+            .confirmationDialog("Der Kommentar ist noch nicht gesendet.", isPresented: $confirmDiscard,
+                                titleVisibility: .visible) {
+                Button("Verwerfen", role: .destructive) { dismiss() }
+                Button("Weiter schreiben", role: .cancel) {}
+            }
+            .task {
+                await loadComments()
+            }
+            .quickLookPreview($preview)
         }
         .tint(Theme.ink)
         .preferredColorScheme(.light)
+        // Kein versehentliches Wegwischen, wenn ein Kommentar angefangen ist.
+        .interactiveDismissDisabled(sending || !trimmedDraft.isEmpty)
     }
 }
 
@@ -612,12 +958,14 @@ struct NewTaskView: View {
     let today: Date
     @Environment(\.dismiss) private var dismiss
 
-    private enum Field { case title, note }
+    private enum Field { case title, note, comment }
     @FocusState private var focus: Field?
 
     @State private var title = ""
     @State private var note = ""
     @State private var showNote = false
+    @State private var comment = ""
+    @State private var showComment = false
     @State private var due: NewDue = .today
     @State private var customDay: Date
     @State private var customTime: DateComponents?
@@ -627,6 +975,7 @@ struct NewTaskView: View {
     @State private var error: String?
     /// Bleibt nach einem Netzfehler gleich, damit Todoist den Befehl nur einmal ausführt.
     @State private var commandId = UUID().uuidString.lowercased()
+    @State private var noteCommandId = UUID().uuidString.lowercased()
 
     init(todoist: TodoistModel, today: Date) {
         self.todoist = todoist
@@ -700,16 +1049,20 @@ struct NewTaskView: View {
                                  day: chosenDay,
                                  time: due == .custom ? customTime : nil,
                                  projectId: projectId,
-                                 forClaude: forClaude)
+                                 forClaude: forClaude,
+                                 comment: showComment ? comment : "")
         Task {
             do {
-                try await todoist.create(draft, uuid: commandId)
+                try await todoist.create(draft, uuid: commandId, noteUuid: noteCommandId)
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 busy = false
                 dismiss()
             } catch let failure as TodoistError {
                 // Nur nach einem Netzfehler dieselbe Kennung behalten (vielleicht kam der Befehl doch an).
-                if failure != .network { commandId = UUID().uuidString.lowercased() }
+                if failure != .network {
+                    commandId = UUID().uuidString.lowercased()
+                    noteCommandId = UUID().uuidString.lowercased()
+                }
                 error = failure.text + " Nichts angelegt."
                 busy = false
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
@@ -755,8 +1108,27 @@ struct NewTaskView: View {
                         }
                         .disabled(busy)
                     }
+                    if showComment {
+                        TextField("Kommentar", text: $comment, axis: .vertical)
+                            .font(.system(size: 15))
+                            .lineLimit(2...10)
+                            .focused($focus, equals: .comment)
+                            .disabled(busy)
+                    } else {
+                        Button {
+                            showComment = true
+                            focus = .comment
+                        } label: {
+                            Label("Kommentar hinzufügen", systemImage: "text.bubble")
+                                .font(.system(size: 15))
+                                .foregroundStyle(Theme.green)
+                        }
+                        .disabled(busy)
+                    }
                 } footer: {
-                    Text("Diktieren: Mikrofon auf der Tastatur.")
+                    Text(showComment
+                         ? "Der Kommentar erscheint in Todoist unter der Aufgabe. Diktieren: Mikrofon auf der Tastatur."
+                         : "Diktieren: Mikrofon auf der Tastatur.")
                 }
 
                 if busy || error != nil {
@@ -848,7 +1220,7 @@ struct NewTaskView: View {
         .tint(Theme.ink)
         .preferredColorScheme(.light)
         // Kein versehentliches Wegwischen, wenn schon etwas eingetippt oder diktiert ist.
-        .interactiveDismissDisabled(busy || !trimmedTitle.isEmpty || !note.isEmpty)
+        .interactiveDismissDisabled(busy || !trimmedTitle.isEmpty || !note.isEmpty || !comment.isEmpty)
     }
 }
 
