@@ -369,6 +369,9 @@ struct TaskDetailView: View {
     @ObservedObject var todoist: TodoistModel
     /// false in der Liste „Für Claude“: dort gibt es kein Verschieben.
     var allowMove: Bool = true
+    /// Seit Build 16: erledigte Aufgabe aus „Von Claude“. Dann kein Verschieben, kein Erledigt,
+    /// und der Kommentar geht mit „Zurück an Claude“ (Aufgabe wieder offen mit @für-claude).
+    var result: ClaudeResult? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var busy = false
@@ -482,6 +485,10 @@ struct TaskDetailView: View {
         sending = true
         sendError = nil
         commentFocused = false
+        if let result {
+            sendBack(text, result: result)
+            return
+        }
         let wantsHandOver = handOver && !isWithClaude
         Task {
             do {
@@ -499,6 +506,39 @@ struct TaskDetailView: View {
                 UINotificationFeedbackGenerator().notificationOccurred(.warning)
             } catch let failure as TodoistError {
                 // Nur nach einem Netzfehler dieselben Kennungen behalten (vielleicht kam der Befehl doch an).
+                if failure != .network { newIds() }
+                sendError = failure.text + " Nichts gesendet."
+                sending = false
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            } catch {
+                sendError = TodoistError.network.text + " Nichts gesendet."
+                sending = false
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            }
+        }
+    }
+
+    /// „Zurück an Claude“. Schließt die Ansicht, sobald die Aufgabe wieder offen ist.
+    private func sendBack(_ text: String, result: ClaudeResult) {
+        Task {
+            do {
+                try await todoist.sendBack(text, for: result, reopenUuid: labelId, noteUuid: commentId)
+                finishSend()
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                dismiss()
+            } catch let failure as TodoistError where failure == .commentMissing {
+                // Wieder offen, aber ohne Kommentar: Text bleibt stehen, ein zweiter Versuch hängt ihn an.
+                newIds()
+                sending = false
+                sendError = failure.text
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            } catch let failure as TodoistError where failure == .reopenFailed {
+                // Der Kommentar ist angekommen: Text nicht doppelt senden.
+                finishSend()
+                sendError = failure.text
+                await loadComments()
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            } catch let failure as TodoistError {
                 if failure != .network { newIds() }
                 sendError = failure.text + " Nichts gesendet."
                 sending = false
@@ -635,12 +675,12 @@ struct TaskDetailView: View {
                     .font(.system(size: 14))
                     .foregroundStyle(Theme.overdue)
             }
-            TextField("Kommentar schreiben", text: $draft, axis: .vertical)
+            TextField(result == nil ? "Kommentar schreiben" : "Rückfrage an Claude", text: $draft, axis: .vertical)
                 .font(.system(size: 15))
                 .lineLimit(2...8)
                 .focused($commentFocused)
                 .disabled(sending)
-            if !isWithClaude {
+            if !isWithClaude && result == nil {
                 Toggle(isOn: $handOver) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("An Claude übergeben").foregroundStyle(Theme.ink)
@@ -655,6 +695,10 @@ struct TaskDetailView: View {
                     if sending {
                         ProgressView()
                         Text("Wird gesendet …").foregroundStyle(Theme.muted)
+                    } else if result != nil {
+                        Label("Zurück an Claude", systemImage: "arrow.uturn.backward.circle.fill")
+                            .fontWeight(.bold)
+                            .foregroundStyle(trimmedDraft.isEmpty ? Theme.faded : Theme.green)
                     } else {
                         Label("Senden", systemImage: "arrow.up.circle.fill")
                             .fontWeight(.bold)
@@ -671,7 +715,9 @@ struct TaskDetailView: View {
         } header: {
             Text(comments.isEmpty ? "Kommentare" : "Kommentare · \(comments.count)")
         } footer: {
-            if isWithClaude {
+            if result != nil {
+                Text("Öffnet die Aufgabe wieder mit @für-claude und hängt deinen Kommentar an. Sie steht dann unter „Für Claude“.")
+            } else if isWithClaude {
                 Text("Bei Claude (@für-claude). Diktieren: Mikrofon auf der Tastatur.")
             } else if handOver {
                 Text("Die Aufgabe geht an den Heim-PC-Claude und erscheint dann unter „Für Claude“ statt unter „Fällig“.")
@@ -694,9 +740,16 @@ struct TaskDetailView: View {
                     }
                 }
                 Section("Details") {
-                    LabeledContent("Fällig") {
-                        Text(dueLine)
-                            .foregroundStyle(task.overdue(today: today) ? Theme.overdue : Theme.muted)
+                    if let result {
+                        LabeledContent("Erledigt") {
+                            Text(stamp(result.completed) ?? "")
+                                .foregroundStyle(Theme.muted)
+                        }
+                    } else {
+                        LabeledContent("Fällig") {
+                            Text(dueLine)
+                                .foregroundStyle(task.overdue(today: today) ? Theme.overdue : Theme.muted)
+                        }
                     }
                     if !task.project.isEmpty {
                         LabeledContent("Projekt", value: task.project)
@@ -707,7 +760,7 @@ struct TaskDetailView: View {
                     }
                 }
                 commentsSection
-                if allowMove && !handedOver {
+                if allowMove && !handedOver && result == nil {
                     Section {
                         if task.overdue(today: today) {
                             moveButton("Heute", target: today)
@@ -743,6 +796,7 @@ struct TaskDetailView: View {
                         }
                     }
                 }
+                if result == nil {
                 Section {
                     Button {
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -755,8 +809,9 @@ struct TaskDetailView: View {
                     }
                     .disabled(sending)
                 }
+                }
             }
-            .navigationTitle("Aufgabe")
+            .navigationTitle(result == nil ? "Aufgabe" : "Von Claude")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

@@ -82,6 +82,22 @@ struct TaskComment: Identifiable, Equatable {
     }
 }
 
+/// Seit Build 16: eine erledigte Aufgabe mit @für-claude und Claudes Rückmeldung (letzter Kommentar).
+/// Todoist kennt keinen eigenen Absender für Claude (alles läuft über Daniels Konto):
+/// Die App nimmt an, dass eine erledigte @für-claude-Aufgabe Claudes Ergebnis ist.
+struct ClaudeResult: Identifiable, Codable, Equatable {
+    let task: DueTask
+    let completed: Date
+    var commentCount: Int
+    /// Text des letzten Kommentars (bei reinem Anhang „Anhang: Name“), nil = keiner.
+    var lastComment: String?
+    var lastPosted: Date?
+
+    var id: String { task.id }
+    /// Schlüssel für „gesehen“: Wird dieselbe Aufgabe später erneut erledigt, gilt sie wieder als neu.
+    var seenKey: String { task.id + "|" + String(Int(completed.timeIntervalSince1970)) }
+}
+
 /// Ein Todoist-Projekt für die Auswahl beim Anlegen. `depth`: Einrückung für Unterprojekte.
 struct TodoistProject: Identifiable, Codable, Equatable, Hashable {
     let id: String
@@ -150,6 +166,9 @@ enum TodoistError: Error {
     case rejected
     case recurrenceLost
     case labelFailed
+    /// Seit Build 16 („Zurück an Claude“).
+    case reopenFailed
+    case commentMissing
 
     var text: String {
         switch self {
@@ -159,6 +178,8 @@ enum TodoistError: Error {
         case .rejected: return "Todoist hat die Änderung abgelehnt."
         case .recurrenceLost: return "Die Wiederholung wäre verloren gegangen. Nichts verschoben."
         case .labelFailed: return "Kommentar gesendet, aber @für-claude wurde nicht gesetzt."
+        case .reopenFailed: return "Kommentar gesendet, aber die Aufgabe wurde nicht wieder geöffnet."
+        case .commentMissing: return "Wieder geöffnet, aber der Kommentar fehlt."
         }
     }
 }
@@ -185,6 +206,9 @@ struct TodoistClient {
         let due: Due?
         let childOrder: Int?
         let addedAt: String?
+        /// Nur bei erledigten Aufgaben (Build 16).
+        let completedAt: String?
+        let noteCount: Int?
 
         struct Due: Decodable {
             let date: String
@@ -337,6 +361,78 @@ struct TodoistClient {
 
     static func isForClaude(_ labels: [String]) -> Bool {
         labels.contains { normalized($0) == normalized(claudeLabel) }
+    }
+
+    // MARK: Erledigt von Claude (Build 16)
+
+    private struct CompletedPage: Decodable {
+        let items: [TaskDTO]
+        let nextCursor: String?
+    }
+
+    private func completedPages(_ query: String) async throws -> [TaskDTO] {
+        var items: [TaskDTO] = []
+        var cursor: String?
+        repeat {
+            var q = query
+            if let cursor { q += "&cursor=" + Self.encode(cursor) }
+            let data = try await request("/tasks/completed/by_completion_date", query: q)
+            guard let page = try? Self.decoder.decode(CompletedPage.self, from: data) else {
+                throw TodoistError.http(0)
+            }
+            items += page.items
+            cursor = page.nextCursor
+        } while cursor != nil && items.count < 500
+        return items
+    }
+
+    /// Erledigte Aufgaben mit @für-claude seit `since`, neueste zuerst.
+    /// Lehnt Todoist den Filter ab, holt die App alle erledigten und prüft die Etiketten selbst.
+    /// Erledigte Vorkommen noch laufender wiederkehrender Aufgaben liefert Todoist hier nicht.
+    func completedForClaude(since: Date, names: [String: String])
+        async throws -> [(task: DueTask, completed: Date, notes: Int?)] {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        let base = "since=" + Self.encode(formatter.string(from: since))
+            + "&until=" + Self.encode(formatter.string(from: Date().addingTimeInterval(120)))
+            + "&limit=200"
+        let dtos: [TaskDTO]
+        do {
+            dtos = try await completedPages(base + "&filter_query=" + Self.encode("@" + Self.claudeLabel)
+                                            + "&filter_lang=en")
+        } catch TodoistError.http(let code) where code == 400 {
+            dtos = try await completedPages(base)
+        }
+        var seen = Set<String>()
+        return dtos.compactMap { dto -> (task: DueTask, completed: Date, notes: Int?)? in
+            guard Self.isForClaude(dto.labels ?? []), !seen.contains(dto.id),
+                  let stamp = dto.completedAt.flatMap(Self.parseStamp),
+                  let task = Self.makeTask(dto, names: names, allowUndated: true) else { return nil }
+            seen.insert(dto.id)
+            return (task, stamp, dto.noteCount)
+        }
+        .sorted { $0.completed > $1.completed }
+    }
+
+    /// „Zurück an Claude“: öffnet die erledigte Aufgabe wieder (item_uncomplete) und hängt den
+    /// Kommentar an (note_add), beides in einem Aufruf mit festen Kennungen. Das Etikett @für-claude bleibt.
+    func sendBack(_ taskId: String, text: String, reopenUuid: String, noteUuid: String) async throws {
+        let commands: [[String: Any]] = [
+            ["type": "item_uncomplete", "uuid": reopenUuid, "args": ["id": taskId]],
+            ["type": "note_add", "uuid": noteUuid, "temp_id": "notiz-" + noteUuid,
+             "args": ["item_id": taskId, "content": text]]
+        ]
+        let object = try await sync(commands)
+        let status = object["sync_status"] as? [String: Any]
+        let reopened = (status?[reopenUuid] as? String) == "ok"
+        let noted = (status?[noteUuid] as? String) == "ok"
+        switch (reopened, noted) {
+        case (true, true): return
+        case (true, false): throw TodoistError.commentMissing
+        case (false, true): throw TodoistError.reopenFailed
+        default: throw TodoistError.rejected
+        }
     }
 
     /// Nur die Projekte (für „Neue Aufgabe“, falls noch keine geladen sind).
@@ -603,7 +699,19 @@ final class TodoistModel: ObservableObject {
     @Published private(set) var notice: String?
     private var noticeTask: Task<Void, Never>?
 
+    /// Seit Build 16: erledigte @für-claude-Aufgaben der letzten 7 Tage, neueste oben.
+    @Published private(set) var results: [ClaudeResult] = []
+    /// Letzter erfolgreicher Abruf der Rückmeldungen und ggf. der Fehler danach.
+    @Published private(set) var resultsUpdated: Date?
+    @Published private(set) var resultsProblem: String?
+    /// Auf diesem iPhone schon angetippte Rückmeldungen (Schlüssel `ClaudeResult.seenKey`).
+    @Published private(set) var seen: Set<String> = []
+
     private static let cacheKey = "todoist.faellig.cache"
+    /// nil = noch nie geladen: Was beim ersten Laden da ist, gilt dann als gesehen.
+    private static let seenStoreKey = "todoist.claude.gesehen"
+    /// Im Cockpit selbst abgehakte @für-claude-Aufgaben – keine Rückmeldung von Claude.
+    private static let selfDoneKey = "todoist.claude.selbst"
     private var loading = false
 
     private struct Cache: Codable {
@@ -613,6 +721,9 @@ final class TodoistModel: ObservableObject {
         var projects: [TodoistProject]? = nil
         /// Seit Build 15.
         var claude: [DueTask]? = nil
+        /// Seit Build 16.
+        var results: [ClaudeResult]? = nil
+        var resultsDate: Date? = nil
     }
 
     init() {
@@ -622,14 +733,125 @@ final class TodoistModel: ObservableObject {
             updated = cache.date
             projects = cache.projects ?? []
             claudeTasks = cache.claude ?? []
+            results = cache.results ?? []
+            resultsUpdated = cache.resultsDate
             loaded = true
         }
+        seen = Set(UserDefaults.standard.stringArray(forKey: Self.seenStoreKey) ?? [])
     }
 
     private func saveCache(date: Date) {
-        if let data = try? JSONEncoder().encode(Cache(tasks: tasks, date: date, projects: projects, claude: claudeTasks)) {
+        let cache = Cache(tasks: tasks, date: date, projects: projects, claude: claudeTasks,
+                          results: results, resultsDate: resultsUpdated)
+        if let data = try? JSONEncoder().encode(cache) {
             UserDefaults.standard.set(data, forKey: Self.cacheKey)
         }
+    }
+
+    // MARK: Rückmeldungen von Claude (Build 16)
+
+    /// Zahl der Rückmeldungen, die auf diesem iPhone noch nicht angetippt wurden.
+    var newResultCount: Int { results.filter { !seen.contains($0.seenKey) }.count }
+
+    func isNew(_ result: ClaudeResult) -> Bool { !seen.contains(result.seenKey) }
+
+    func markSeen(_ result: ClaudeResult) {
+        guard !seen.contains(result.seenKey) else { return }
+        seen.insert(result.seenKey)
+        UserDefaults.standard.set(Array(seen), forKey: Self.seenStoreKey)
+    }
+
+    private func rememberSelfDone(_ id: String, _ on: Bool) {
+        var list = UserDefaults.standard.stringArray(forKey: Self.selfDoneKey) ?? []
+        list.removeAll { $0 == id }
+        if on { list.append(id) }
+        UserDefaults.standard.set(Array(list.suffix(100)), forKey: Self.selfDoneKey)
+    }
+
+    /// Erledigte @für-claude-Aufgaben der letzten 7 Tage (heute und 6 Tage zurück) mit letztem Kommentar.
+    /// Kommentare werden nur neu gelesen, wenn sich ihre Zahl geändert hat.
+    private func loadResults(token: String) async {
+        let client = TodoistClient(token: token)
+        let calendar = Calendar.current
+        let since = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: Date())) ?? Date()
+        var names: [String: String] = [:]
+        for project in projects { names[project.id] = project.name }
+        do {
+            let found = try await client.completedForClaude(since: since, names: names)
+            let selfDone = Set(UserDefaults.standard.stringArray(forKey: Self.selfDoneKey) ?? [])
+            var previous: [String: ClaudeResult] = [:]
+            for result in results { previous[result.id] = result }
+
+            var fresh: [ClaudeResult] = []
+            await withTaskGroup(of: ClaudeResult.self) { group in
+                for item in found where !selfDone.contains(item.task.id) {
+                    let old = previous[item.task.id]
+                    group.addTask {
+                        var result = ClaudeResult(task: item.task, completed: item.completed,
+                                                  commentCount: item.notes ?? 0, lastComment: nil, lastPosted: nil)
+                        if let count = item.notes {
+                            if count == 0 { return result }
+                            if let old, old.commentCount == count, old.lastComment != nil {
+                                result.lastComment = old.lastComment
+                                result.lastPosted = old.lastPosted
+                                return result
+                            }
+                        }
+                        if let list = try? await client.comments(of: item.task.id) {
+                            result.commentCount = list.count
+                            if let last = list.last {
+                                result.lastComment = last.text.isEmpty
+                                    ? "Anhang: " + (last.attachment?.name ?? "Datei") : last.text
+                                result.lastPosted = last.posted
+                            }
+                        } else if let old {
+                            result.lastComment = old.lastComment
+                            result.lastPosted = old.lastPosted
+                        }
+                        return result
+                    }
+                }
+                for await result in group { fresh.append(result) }
+            }
+            fresh.sort { $0.completed > $1.completed }
+
+            let keys = Set(fresh.map(\.seenKey))
+            if UserDefaults.standard.stringArray(forKey: Self.seenStoreKey) == nil {
+                seen = keys
+            } else {
+                seen = seen.intersection(keys)
+            }
+            UserDefaults.standard.set(Array(seen), forKey: Self.seenStoreKey)
+
+            results = fresh
+            resultsUpdated = Date()
+            resultsProblem = nil
+            saveCache(date: updated ?? Date())
+        } catch let error as TodoistError {
+            resultsProblem = error.text
+        } catch {
+            resultsProblem = TodoistError.network.text
+        }
+    }
+
+    /// „Zurück an Claude“: Kommentar anhängen und die Aufgabe wieder öffnen.
+    /// Sie verschwindet aus „Von Claude“ und steht wieder oben in „Für Claude“.
+    /// Wirft den Fehler weiter, damit der Text stehen bleibt.
+    func sendBack(_ text: String, for result: ClaudeResult, reopenUuid: String, noteUuid: String) async throws {
+        guard let token = TodoistKeychain.read() else { throw TodoistError.unauthorized }
+        var failure: TodoistError?
+        do {
+            try await TodoistClient(token: token).sendBack(result.task.id, text: text,
+                                                           reopenUuid: reopenUuid, noteUuid: noteUuid)
+        } catch TodoistError.commentMissing {
+            failure = .commentMissing
+        }
+        results.removeAll { $0.id == result.id }
+        if !claudeTasks.contains(where: { $0.id == result.id }) { claudeTasks.insert(result.task, at: 0) }
+        saveCache(date: updated ?? Date())
+        problem = nil
+        showNotice(result.task.project.isEmpty ? "Zurück an Claude" : "Zurück an Claude · \(result.task.project)")
+        if let failure { throw failure }
     }
 
     /// Überfällige zuerst (älteste oben), dann heute: mit Uhrzeit nach Uhrzeit, dann nach Priorität.
@@ -670,11 +892,17 @@ final class TodoistModel: ObservableObject {
             saveCache(date: Date())
         } catch let error as TodoistError {
             problem = error.text
+            resultsProblem = error.text
             loaded = true
+            return
         } catch {
             problem = TodoistError.network.text
+            resultsProblem = TodoistError.network.text
             loaded = true
+            return
         }
+        // Erst nach „Fällig“, damit die Projektnamen da sind; ein Fehler hier stört „Fällig“ nicht.
+        await loadResults(token: token)
     }
 
     func complete(_ task: DueTask) async {
@@ -682,6 +910,7 @@ final class TodoistModel: ObservableObject {
         done.insert(task.id)
         do {
             try await TodoistClient(token: token).close(task.id)
+            if TodoistClient.isForClaude(task.labels) { rememberSelfDone(task.id, true) }
             problem = nil
         } catch {
             done.remove(task.id)
@@ -694,6 +923,7 @@ final class TodoistModel: ObservableObject {
         done.remove(task.id)
         do {
             try await TodoistClient(token: token).reopen(task.id)
+            rememberSelfDone(task.id, false)
             problem = nil
         } catch {
             done.insert(task.id)
@@ -898,6 +1128,9 @@ final class TodoistModel: ObservableObject {
         moved = [:]
         projects = []
         claudeTasks = []
+        results = []
+        resultsUpdated = nil
+        resultsProblem = nil
         notice = nil
         updated = nil
         problem = nil

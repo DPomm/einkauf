@@ -2,7 +2,8 @@ import SwiftUI
 import UIKit
 
 /// Seite „Heute“ nach dem Entwurf: Datum, Termine von heute, Einkauf-Kachel.
-/// Fällig kommt aus Todoist (Build 12). Rückmeldungen von Claude und Inbox kommen später.
+/// Fällig kommt aus Todoist (Build 12), „Von Claude“ aus erledigten @für-claude-Aufgaben (Build 16).
+/// Inbox kommt später.
 struct HeuteView: View {
     @ObservedObject var calendar: CalendarModel
     @ObservedObject var todoist: TodoistModel
@@ -43,6 +44,7 @@ struct HeuteView: View {
 
                 termine
                 FaelligCard(todoist: todoist, today: Calendar.current.startOfDay(for: calendar.day)) { showingSettings = true }
+                VonClaudeCard(todoist: todoist, today: Calendar.current.startOfDay(for: calendar.day))
                 einkaufKachel
             }
             .padding(.horizontal, 16)
