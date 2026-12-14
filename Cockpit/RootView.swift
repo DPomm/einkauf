@@ -24,6 +24,11 @@ struct RootView: View {
     @StateObject private var calendar = CalendarModel()
     @StateObject private var todoist = TodoistModel()
     @State private var keyboardShown = false
+    /// Seit Build 18: Fenster hinter dem Plus-Knopf, Einstellungen (ohne Todoist-Schlüssel), Bestätigung.
+    @State private var quickOpen = false
+    @State private var settingsOpen = false
+    @State private var toast: String?
+    @State private var toastTask: Task<Void, Never>?
 
     var body: some View {
         Group {
@@ -40,9 +45,26 @@ struct RootView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             // Beim Tippen (z. B. Artikel hinzufügen) verschwindet die Leiste,
             // damit das Eingabefeld direkt über der Tastatur sitzt.
-            if !keyboardShown {
-                TabBar(tab: $router.tab)
+            VStack(spacing: 0) {
+                if let toast {
+                    ToastView(text: toast)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                if !keyboardShown {
+                    TabBar(tab: $router.tab, plus: openQuick)
+                }
             }
+            .animation(.easeInOut(duration: 0.25), value: toast)
+        }
+        .sheet(isPresented: $quickOpen) {
+            AnClaudeView(todoist: todoist, shopping: controller) { message in
+                showToast(message)
+            }
+        }
+        .sheet(isPresented: $settingsOpen) {
+            SettingsView(calendar: calendar, todoist: todoist)
         }
         .background(Theme.background.ignoresSafeArea())
         .foregroundStyle(Theme.ink)
@@ -70,6 +92,28 @@ struct RootView: View {
         }
     }
 
+    /// Plus-Knopf: ohne Todoist-Schlüssel zuerst die Einstellungen.
+    private func openQuick() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if todoist.hasToken {
+            quickOpen = true
+        } else {
+            settingsOpen = true
+        }
+    }
+
+    /// Grüner Hinweis über der Tab-Leiste, etwa 4 Sekunden, auf jeder Seite.
+    private func showToast(_ text: String) {
+        toastTask?.cancel()
+        toast = text
+        UIAccessibility.post(notification: .announcement, argument: text)
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            toast = nil
+        }
+    }
+
     private func reloadAll() async {
         await controller.reload()
         await calendar.reload()
@@ -81,11 +125,14 @@ struct RootView: View {
 
 struct TabBar: View {
     @Binding var tab: AppTab
+    /// Seit Build 18: Plus-Knopf „An Claude“ in der Mitte.
+    var plus: () -> Void
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(alignment: .bottom, spacing: 0) {
             item(.heute, title: "Heute", symbol: "sun.max")
             item(.projekte, title: "Projekte", symbol: "square.stack")
+            plusButton
             item(.dateien, title: "Dateien", symbol: "folder", enabled: false)
             item(.einkauf, title: "Einkauf", symbol: "cart")
         }
@@ -94,6 +141,25 @@ struct TabBar: View {
         .padding(.bottom, 2)
         .background(Color.white.ignoresSafeArea(edges: .bottom))
         .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+    }
+
+    /// Grüner Kreis mit Papierflieger, ragt etwas über die Leiste hinaus.
+    private var plusButton: some View {
+        Button(action: plus) {
+            Image(systemName: "paperplane.fill")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 56, height: 56)
+                .background(Theme.green, in: Circle())
+                .shadow(color: Theme.ink.opacity(0.22), radius: 6, y: 3)
+                .frame(maxWidth: .infinity)
+                .padding(.top, -20)
+                .padding(.bottom, 2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("An Claude")
+        .accessibilityHint("Auftrag an Claude, Aufgabe oder Einkauf diktieren oder tippen")
     }
 
     private func item(_ target: AppTab, title: String, symbol: String, enabled: Bool = true) -> some View {
@@ -171,5 +237,28 @@ struct InfoCard<Content: View>: View {
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+// MARK: Bestätigung über der Tab-Leiste (seit Build 18)
+
+struct ToastView: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 15, weight: .bold))
+            Text(text)
+                .font(.system(size: 15, weight: .semibold))
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Theme.green, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isStaticText)
     }
 }

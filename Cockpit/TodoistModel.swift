@@ -1188,7 +1188,10 @@ final class TodoistModel: ObservableObject {
 
     /// Legt eine Aufgabe an. Wirft den Fehler weiter, damit die Eingabe stehen bleibt.
     /// Fällt sie auf heute oder früher und ist nicht verborgen, erscheint sie sofort unter „Fällig“.
-    func create(_ draft: NewTaskDraft, uuid: String, noteUuid: String) async throws {
+    /// Gibt den Bestätigungstext zurück. Mit `announce: false` (Plus-Knopf, Build 18) erscheint er nicht
+    /// als grüne Zeile auf „Fällig“, weil die Tab-Leiste ihn selbst zeigt.
+    @discardableResult
+    func create(_ draft: NewTaskDraft, uuid: String, noteUuid: String, announce: Bool = true) async throws -> String {
         guard let token = TodoistKeychain.read() else { throw TodoistError.unauthorized }
         let calendar = Calendar.current
         var raw: String?
@@ -1239,7 +1242,8 @@ final class TodoistModel: ObservableObject {
         }
         var text = draft.forClaude ? "An Claude übergeben · \(project)" : "Angelegt \(when) · \(project)"
         if result.commentFailed { text += " · Kommentar fehlt" }
-        showNotice(text)
+        if announce { showNotice(text) }
+        return text
     }
 
     /// Kommentare einer Aufgabe frisch von Todoist.
