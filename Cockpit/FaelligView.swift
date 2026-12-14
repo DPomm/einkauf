@@ -11,6 +11,8 @@ extension Theme {
 private struct DetailItem: Identifiable {
     let task: DueTask
     let forClaude: Bool
+    /// Seit Build 17: Claude hat zuletzt kommentiert (Rückfrage).
+    var question: Bool = false
     var id: String { task.id }
 }
 
@@ -120,7 +122,8 @@ struct FaelligCard: View {
             }
         }
         .sheet(item: $detail) { item in
-            TaskDetailView(task: item.task, today: today, todoist: todoist, allowMove: !item.forClaude)
+            TaskDetailView(task: item.task, today: today, todoist: todoist, allowMove: !item.forClaude,
+                           question: item.question)
         }
         .sheet(isPresented: $adding) {
             NewTaskView(todoist: todoist, today: today)
@@ -132,6 +135,7 @@ struct FaelligCard: View {
     private var claudeSection: some View {
         let list = todoist.claudeTasks
         let open = list.filter { !todoist.done.contains($0.id) }.count
+        let asking = todoist.questions.count
         return VStack(alignment: .leading, spacing: 0) {
             Divider().padding(.top, 6)
             Button {
@@ -146,6 +150,11 @@ struct FaelligCard: View {
                     Text("Für Claude · \(open)")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(Theme.ink)
+                    if asking > 0 {
+                        Text(asking == 1 ? "· 1 Rückfrage" : "· \(asking) Rückfragen")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(Theme.green)
+                    }
                     Spacer()
                     Image(systemName: claudeExpanded ? "chevron.up" : "chevron.down")
                         .font(.system(size: 13, weight: .bold))
@@ -158,15 +167,26 @@ struct FaelligCard: View {
             .accessibilityLabel(claudeExpanded ? "Für Claude zuklappen" : "Für Claude aufklappen")
             if claudeExpanded {
                 ForEach(list) { task in
+                    let question = todoist.question(for: task.id)
                     TaskRow(task: task,
                             today: today,
                             done: todoist.done.contains(task.id),
-                            subtitle: claudeSubtitle(task),
+                            subtitle: question.map(questionSubtitle) ?? claudeSubtitle(task),
+                            accent: question != nil,
                             toggle: { toggle(task) },
-                            open: { detail = DetailItem(task: task, forClaude: true) })
+                            open: {
+                                if let question { todoist.markSeen(question) }
+                                detail = DetailItem(task: task, forClaude: true, question: question != nil)
+                            })
                 }
             }
         }
+    }
+
+    /// Seit Build 17: „Rückfrage · heute, 09:48“.
+    private func questionSubtitle(_ question: ClaudeQuestion) -> String {
+        guard let posted = question.thread.lastPosted else { return "Rückfrage" }
+        return "Rückfrage · " + claudeWhen(posted)
     }
 
     /// „ohne Datum“, „heute“, „seit Mo, 7.12.“ oder „Mi, 16.12.“, dazu ggf. die Uhrzeit.
@@ -266,6 +286,8 @@ struct TaskRow: View {
     var movedTo: Date? = nil
     /// Eigene zweite Zeile (Liste „Für Claude“); sonst „gestern“ / Uhrzeit wie bei „Fällig“.
     var subtitle: String? = nil
+    /// Seit Build 17: zweite Zeile grün mit Sprechblase (Rückfrage von Claude).
+    var accent: Bool = false
     var toggle: () -> Void
     var undoMove: () -> Void = {}
     var open: () -> Void
@@ -332,7 +354,15 @@ struct TaskRow: View {
                         .strikethrough(done)
                         .foregroundStyle(done ? Theme.faded : Theme.ink)
                         .lineLimit(2)
-                    if !done, let sub = subtitle ?? dueText(task, today: today) {
+                    if !done, accent, let sub = subtitle {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bubble.left.fill")
+                                .font(.system(size: 10))
+                            Text(sub)
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.green)
+                    } else if !done, let sub = subtitle ?? dueText(task, today: today) {
                         Text(sub)
                             .font(.system(size: 12, weight: task.overdue(today: today) ? .semibold : .regular))
                             .foregroundStyle(task.overdue(today: today) ? Theme.overdue : Theme.muted)
@@ -372,6 +402,9 @@ struct TaskDetailView: View {
     /// Seit Build 16: erledigte Aufgabe aus „Von Claude“. Dann kein Verschieben, kein Erledigt,
     /// und der Kommentar geht mit „Zurück an Claude“ (Aufgabe wieder offen mit @für-claude).
     var result: ClaudeResult? = nil
+    /// Seit Build 17: offene @für-claude-Aufgabe mit Rückfrage von Claude. Antworten = Kommentar schreiben,
+    /// die Aufgabe bleibt offen bei Claude.
+    var question: Bool = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var busy = false
@@ -473,6 +506,8 @@ struct TaskDetailView: View {
         do {
             comments = try await todoist.comments(for: task)
             commentsError = nil
+            // Seit Build 17: Stand für die Rückfragen gleich übernehmen (z. B. Antwort in der Todoist-App).
+            if result == nil { todoist.updateThread(task.id, comments: comments) }
         } catch {
             commentsError = "Kommentare nicht geladen. " + ((error as? TodoistError)?.text ?? TodoistError.network.text)
         }
@@ -675,7 +710,8 @@ struct TaskDetailView: View {
                     .font(.system(size: 14))
                     .foregroundStyle(Theme.overdue)
             }
-            TextField(result == nil ? "Kommentar schreiben" : "Rückfrage an Claude", text: $draft, axis: .vertical)
+            TextField(result != nil ? "Rückfrage an Claude" : (question ? "Antwort an Claude" : "Kommentar schreiben"),
+                      text: $draft, axis: .vertical)
                 .font(.system(size: 15))
                 .lineLimit(2...8)
                 .focused($commentFocused)
@@ -717,6 +753,8 @@ struct TaskDetailView: View {
         } footer: {
             if result != nil {
                 Text("Öffnet die Aufgabe wieder mit @für-claude und hängt deinen Kommentar an. Sie steht dann unter „Für Claude“.")
+            } else if question {
+                Text("Claude wartet auf deine Antwort. Die Aufgabe bleibt offen bei Claude (@für-claude); die Rückfrage verschwindet, sobald deine Antwort der letzte Kommentar ist. Diktieren: Mikrofon auf der Tastatur.")
             } else if isWithClaude {
                 Text("Bei Claude (@für-claude). Diktieren: Mikrofon auf der Tastatur.")
             } else if handOver {
@@ -811,7 +849,7 @@ struct TaskDetailView: View {
                 }
                 }
             }
-            .navigationTitle(result == nil ? "Aufgabe" : "Von Claude")
+            .navigationTitle(result != nil ? "Von Claude" : (question ? "Rückfrage" : "Aufgabe"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

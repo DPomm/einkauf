@@ -30,6 +30,8 @@ struct DueTask: Identifiable, Codable, Equatable {
     var undated: Bool? = nil
     /// Seit Build 15: Zeitpunkt des Anlegens, zum Sortieren der Liste „Für Claude“ (neueste oben).
     var added: Date? = nil
+    /// Seit Build 17: Zahl der Kommentare, wie Todoist sie meldet (nil = unbekannt).
+    var noteCount: Int? = nil
 
     var isUndated: Bool { undated == true }
 
@@ -44,6 +46,7 @@ struct DueTask: Identifiable, Codable, Equatable {
         copy.dueLang = dueLang
         copy.dueTimezone = dueTimezone
         copy.added = added
+        copy.noteCount = noteCount
         return copy
     }
 
@@ -57,6 +60,7 @@ struct DueTask: Identifiable, Codable, Equatable {
         copy.dueTimezone = dueTimezone
         copy.undated = undated
         copy.added = added
+        copy.noteCount = noteCount
         return copy
     }
 }
@@ -96,6 +100,81 @@ struct ClaudeResult: Identifiable, Codable, Equatable {
     var id: String { task.id }
     /// Schlüssel für „gesehen“: Wird dieselbe Aufgabe später erneut erledigt, gilt sie wieder als neu.
     var seenKey: String { task.id + "|" + String(Int(completed.timeIntervalSince1970)) }
+}
+
+/// Seit Build 17: Kommentare an Claude erkennen. Todoist kennt keinen eigenen Absender;
+/// Abmachung: Jeder Kommentar von Claude beginnt mit „Claude:“.
+enum ClaudeText {
+    private static func lowered(_ text: String) -> String {
+        text.precomposedStringWithCanonicalMapping.lowercased()
+    }
+
+    /// true, wenn der Kommentar (nach Leerraum am Anfang) mit „Claude:“ beginnt.
+    static func isFromClaude(_ text: String) -> Bool {
+        lowered(text.trimmingCharacters(in: .whitespacesAndNewlines)).hasPrefix("claude:")
+    }
+
+    /// Ohne „Claude:“ und ohne folgendes „Rückfrage:“ (für die Zeile; die Aufgabenansicht zeigt alles).
+    static func stripped(_ text: String) -> String {
+        var rest = text.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        if lowered(rest).hasPrefix("claude:") {
+            rest = String(rest.dropFirst("claude:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let marker = "rückfrage:".precomposedStringWithCanonicalMapping
+        if lowered(rest).hasPrefix(marker) {
+            rest = String(rest.dropFirst(marker.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return rest.isEmpty ? text : rest
+    }
+
+    /// Schlichter Text für eine Zeile: Präfix weg, Markdown ohne Zeichen, Zeilenumbrüche zu Leerzeichen.
+    static func line(_ text: String) -> String {
+        let short = stripped(text)
+        let plain = (try? AttributedString(markdown: short,
+                                          options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            .map { String($0.characters) } ?? short
+        return plain.replacingOccurrences(of: "\n", with: " ")
+    }
+}
+
+/// Seit Build 17: Stand der Kommentare einer offenen @für-claude-Aufgabe (letzter Kommentar).
+struct ClaudeThread: Codable, Equatable {
+    var count: Int
+    var lastId: String? = nil
+    /// Text des letzten Kommentars (bei reinem Anhang „Anhang: Name“).
+    var lastText: String? = nil
+    var lastPosted: Date? = nil
+
+    /// Letzter Kommentar ist von Claude: Claude wartet auf Daniel.
+    var fromClaude: Bool { lastText.map(ClaudeText.isFromClaude) ?? false }
+
+    init(count: Int, lastId: String? = nil, lastText: String? = nil, lastPosted: Date? = nil) {
+        self.count = count
+        self.lastId = lastId
+        self.lastText = lastText
+        self.lastPosted = lastPosted
+    }
+
+    init(_ comments: [TaskComment]) {
+        count = comments.count
+        if let last = comments.last {
+            lastId = last.id
+            lastText = last.text.isEmpty ? "Anhang: " + (last.attachment?.name ?? "Datei") : last.text
+            lastPosted = last.posted
+        }
+    }
+}
+
+/// Seit Build 17: eine offene @für-claude-Aufgabe, bei der Claudes Kommentar der letzte ist.
+struct ClaudeQuestion: Identifiable, Equatable {
+    let task: DueTask
+    let thread: ClaudeThread
+
+    var id: String { task.id }
+    /// Schlüssel für „gesehen“: Jeder neue Kommentar von Claude gilt wieder als neu.
+    var seenKey: String {
+        task.id + "|" + (thread.lastId ?? String(Int(thread.lastPosted?.timeIntervalSince1970 ?? 0)))
+    }
 }
 
 /// Ein Todoist-Projekt für die Auswahl beim Anlegen. `depth`: Einrückung für Unterprojekte.
@@ -461,6 +540,7 @@ struct TodoistClient {
                                order: dto.childOrder ?? 0)
             task.undated = true
             task.added = dto.addedAt.flatMap(parseStamp)
+            task.noteCount = dto.noteCount
             return task
         }
         var task = DueTask(id: dto.id,
@@ -478,6 +558,7 @@ struct TodoistClient {
         task.dueLang = due.lang
         task.dueTimezone = due.timezone
         task.added = dto.addedAt.flatMap(parseStamp)
+        task.noteCount = dto.noteCount
         return task
     }
 
@@ -707,11 +788,18 @@ final class TodoistModel: ObservableObject {
     /// Auf diesem iPhone schon angetippte Rückmeldungen (Schlüssel `ClaudeResult.seenKey`).
     @Published private(set) var seen: Set<String> = []
 
+    /// Seit Build 17: letzter Kommentar je offener @für-claude-Aufgabe (Schlüssel: Aufgaben-ID).
+    @Published private(set) var threads: [String: ClaudeThread] = [:]
+    /// Auf diesem iPhone schon angetippte Rückfragen (Schlüssel `ClaudeQuestion.seenKey`).
+    @Published private(set) var seenQuestions: Set<String> = []
+
     private static let cacheKey = "todoist.faellig.cache"
     /// nil = noch nie geladen: Was beim ersten Laden da ist, gilt dann als gesehen.
     private static let seenStoreKey = "todoist.claude.gesehen"
     /// Im Cockpit selbst abgehakte @für-claude-Aufgaben – keine Rückmeldung von Claude.
     private static let selfDoneKey = "todoist.claude.selbst"
+    /// Seit Build 17. nil = noch nie geladen: Was beim ersten Laden da ist, gilt als gesehen.
+    private static let seenQuestionsKey = "todoist.claude.fragen.gesehen"
     private var loading = false
 
     private struct Cache: Codable {
@@ -724,6 +812,8 @@ final class TodoistModel: ObservableObject {
         /// Seit Build 16.
         var results: [ClaudeResult]? = nil
         var resultsDate: Date? = nil
+        /// Seit Build 17.
+        var threads: [String: ClaudeThread]? = nil
     }
 
     init() {
@@ -735,17 +825,101 @@ final class TodoistModel: ObservableObject {
             claudeTasks = cache.claude ?? []
             results = cache.results ?? []
             resultsUpdated = cache.resultsDate
+            threads = cache.threads ?? [:]
             loaded = true
         }
         seen = Set(UserDefaults.standard.stringArray(forKey: Self.seenStoreKey) ?? [])
+        seenQuestions = Set(UserDefaults.standard.stringArray(forKey: Self.seenQuestionsKey) ?? [])
     }
 
     private func saveCache(date: Date) {
         let cache = Cache(tasks: tasks, date: date, projects: projects, claude: claudeTasks,
-                          results: results, resultsDate: resultsUpdated)
+                          results: results, resultsDate: resultsUpdated, threads: threads)
         if let data = try? JSONEncoder().encode(cache) {
             UserDefaults.standard.set(data, forKey: Self.cacheKey)
         }
+    }
+
+    // MARK: Rückfragen von Claude (Build 17)
+
+    /// Offene @für-claude-Aufgaben, deren letzter Kommentar mit „Claude:“ beginnt, neueste Rückfrage oben.
+    /// Im Cockpit gerade abgehakte fallen weg.
+    var questions: [ClaudeQuestion] {
+        claudeTasks.compactMap { task -> ClaudeQuestion? in
+            guard !done.contains(task.id), let thread = threads[task.id], thread.fromClaude else { return nil }
+            return ClaudeQuestion(task: task, thread: thread)
+        }
+        .sorted { ($0.thread.lastPosted ?? .distantPast) > ($1.thread.lastPosted ?? .distantPast) }
+    }
+
+    func question(for taskId: String) -> ClaudeQuestion? {
+        questions.first { $0.id == taskId }
+    }
+
+    var newQuestionCount: Int { questions.filter { !seenQuestions.contains($0.seenKey) }.count }
+
+    func isNew(_ question: ClaudeQuestion) -> Bool { !seenQuestions.contains(question.seenKey) }
+
+    func markSeen(_ question: ClaudeQuestion) {
+        guard !seenQuestions.contains(question.seenKey) else { return }
+        seenQuestions.insert(question.seenKey)
+        UserDefaults.standard.set(Array(seenQuestions), forKey: Self.seenQuestionsKey)
+    }
+
+    /// Frisch geladene Kommentare aus der Aufgabenansicht übernehmen (z. B. Antwort in der Todoist-App).
+    func updateThread(_ taskId: String, comments: [TaskComment]) {
+        guard claudeTasks.contains(where: { $0.id == taskId }) else { return }
+        let thread = ClaudeThread(comments)
+        guard threads[taskId] != thread else { return }
+        threads[taskId] = thread
+        saveCache(date: updated ?? Date())
+    }
+
+    /// Eigener Kommentar an einer @für-claude-Aufgabe: Er ist jetzt der letzte, die Rückfrage ist beantwortet.
+    private func noteOwnComment(_ comment: TaskComment, on taskId: String, previousCount: Int?) {
+        let count = (previousCount ?? threads[taskId]?.count ?? 0) + 1
+        threads[taskId] = ClaudeThread(count: count, lastId: comment.id, lastText: comment.text,
+                                       lastPosted: comment.posted ?? Date())
+    }
+
+    /// Letzten Kommentar je offener @für-claude-Aufgabe lesen. Neu gelesen wird nur,
+    /// wenn sich die Kommentarzahl geändert hat oder Todoist keine Zahl liefert.
+    private func loadThreads(token: String) async {
+        let client = TodoistClient(token: token)
+        let previous = threads
+        var fresh: [String: ClaudeThread] = [:]
+        await withTaskGroup(of: (String, ClaudeThread?).self) { group in
+            for task in claudeTasks {
+                let old = previous[task.id]
+                let count = task.noteCount
+                group.addTask {
+                    if let count {
+                        if count == 0 { return (task.id, ClaudeThread(count: 0)) }
+                        if let old, old.count == count { return (task.id, old) }
+                    }
+                    if let list = try? await client.comments(of: task.id) {
+                        var thread = ClaudeThread(list)
+                        // Todoists Zahl merken, damit beim nächsten Laden nicht unnötig neu gelesen wird.
+                        if let count { thread.count = count }
+                        return (task.id, thread)
+                    }
+                    return (task.id, old)
+                }
+            }
+            for await (id, thread) in group {
+                if let thread { fresh[id] = thread }
+            }
+        }
+        threads = fresh
+
+        let keys = Set(questions.map(\.seenKey))
+        if UserDefaults.standard.stringArray(forKey: Self.seenQuestionsKey) == nil {
+            seenQuestions = keys
+        } else {
+            seenQuestions = seenQuestions.intersection(keys)
+        }
+        UserDefaults.standard.set(Array(seenQuestions), forKey: Self.seenQuestionsKey)
+        saveCache(date: updated ?? Date())
     }
 
     // MARK: Rückmeldungen von Claude (Build 16)
@@ -848,6 +1022,10 @@ final class TodoistModel: ObservableObject {
         }
         results.removeAll { $0.id == result.id }
         if !claudeTasks.contains(where: { $0.id == result.id }) { claudeTasks.insert(result.task, at: 0) }
+        if failure == nil {
+            noteOwnComment(TaskComment(id: noteUuid, text: text, posted: Date(), attachment: nil),
+                           on: result.id, previousCount: result.commentCount)
+        }
         saveCache(date: updated ?? Date())
         problem = nil
         showNotice(result.task.project.isEmpty ? "Zurück an Claude" : "Zurück an Claude · \(result.task.project)")
@@ -879,11 +1057,15 @@ final class TodoistModel: ObservableObject {
         guard !loading else { return }
         loading = true
         defer { loading = false }
+        var claudeLoaded = false
         do {
             let fresh = try await TodoistClient(token: token).dueTasks()
             tasks = fresh.tasks
             projects = fresh.projects
-            if let claude = fresh.claude { claudeTasks = claude }
+            if let claude = fresh.claude {
+                claudeTasks = claude
+                claudeLoaded = true
+            }
             done = []
             moved = [:]
             updated = Date()
@@ -902,6 +1084,8 @@ final class TodoistModel: ObservableObject {
             return
         }
         // Erst nach „Fällig“, damit die Projektnamen da sind; ein Fehler hier stört „Fällig“ nicht.
+        // Seit Build 17 zuerst die Rückfragen (nur wenn die Liste „Für Claude“ frisch geladen ist).
+        if claudeLoaded { await loadThreads(token: token) }
         await loadResults(token: token)
     }
 
@@ -1080,6 +1264,11 @@ final class TodoistModel: ObservableObject {
             let after = current.relabeled(newLabels)
             tasks.removeAll { $0.id == task.id }
             if !claudeTasks.contains(where: { $0.id == task.id }) { claudeTasks.insert(after, at: 0) }
+        }
+        if claudeTasks.contains(where: { $0.id == task.id }) {
+            noteOwnComment(comment, on: task.id, previousCount: nil)
+        }
+        if newLabels != nil || claudeTasks.contains(where: { $0.id == task.id }) {
             saveCache(date: updated ?? Date())
         }
         problem = nil
@@ -1128,6 +1317,7 @@ final class TodoistModel: ObservableObject {
         moved = [:]
         projects = []
         claudeTasks = []
+        threads = [:]
         results = []
         resultsUpdated = nil
         resultsProblem = nil

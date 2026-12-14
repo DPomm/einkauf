@@ -1,27 +1,58 @@
 import SwiftUI
 import UIKit
 
-/// Karte „Von Claude“ auf Heute (Build 16): erledigte @für-claude-Aufgaben der letzten 7 Tage
-/// mit dem letzten Kommentar als Rückmeldung. Neu ist, was auf diesem iPhone noch nicht angetippt wurde.
+/// „heute, 09:48“, „gestern, 22:55“ oder „Do, 10.12.“ (Karte „Von Claude“, Liste „Für Claude“).
+func claudeWhen(_ date: Date) -> String {
+    let calendar = Calendar.current
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "de_DE")
+    if calendar.isDateInToday(date) {
+        formatter.dateFormat = "'heute,' HH:mm"
+    } else if calendar.isDateInYesterday(date) {
+        formatter.dateFormat = "'gestern,' HH:mm"
+    } else {
+        formatter.dateFormat = "EE, d.M."
+    }
+    return formatter.string(from: date)
+}
+
+/// Karte „Von Claude“ auf Heute.
+/// Build 16: erledigte @für-claude-Aufgaben der letzten 7 Tage mit dem letzten Kommentar als Rückmeldung.
+/// Build 17: darüber der Abschnitt „Rückfrage“ – offene @für-claude-Aufgaben, deren letzter Kommentar
+/// mit „Claude:“ beginnt. Neu ist, was auf diesem iPhone noch nicht angetippt wurde.
 /// Erscheint nur, wenn es etwas gibt.
 struct VonClaudeCard: View {
     @ObservedObject var todoist: TodoistModel
     let today: Date
     @State private var expanded = false
-    @State private var detail: ClaudeResult?
+    @State private var detail: Detail?
 
     private static let limit = 8
 
+    /// Was die Aufgabenansicht zeigt: eine Rückmeldung (erledigt) oder eine Rückfrage (offen).
+    private enum Detail: Identifiable {
+        case result(ClaudeResult)
+        case question(ClaudeQuestion)
+
+        var id: String {
+            switch self {
+            case .result(let result): return "r" + result.id
+            case .question(let question): return "q" + question.id
+            }
+        }
+    }
+
     var body: some View {
-        if todoist.hasToken && !todoist.results.isEmpty {
+        if todoist.hasToken && (!todoist.results.isEmpty || !todoist.questions.isEmpty) {
             card
         }
     }
 
     private var card: some View {
+        let questions = todoist.questions
         let all = todoist.results
         let shown = expanded ? all : Array(all.prefix(Self.limit))
-        let fresh = todoist.newResultCount
+        let fresh = todoist.newResultCount + todoist.newQuestionCount
 
         return InfoCard {
             HStack(spacing: 6) {
@@ -33,28 +64,57 @@ struct VonClaudeCard: View {
                         .foregroundStyle(Theme.green)
                 }
             }
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(shown) { result in
-                    ResultRow(result: result, isNew: todoist.isNew(result), today: today) {
-                        UISelectionFeedbackGenerator().selectionChanged()
-                        todoist.markSeen(result)
-                        detail = result
+            if !questions.isEmpty {
+                subLabel(questions.count == 1 ? "Rückfrage" : "Rückfragen · \(questions.count)",
+                         icon: "bubble.left.fill", color: Theme.green)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(questions) { question in
+                        ClaudeRow(title: question.task.title,
+                                  comment: question.thread.lastText.map(ClaudeText.line),
+                                  when: question.thread.lastPosted.map(claudeWhen),
+                                  project: question.task.project,
+                                  isNew: todoist.isNew(question),
+                                  hint: "Rückfrage von Claude") {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            todoist.markSeen(question)
+                            detail = .question(question)
+                        }
                     }
-                }
-                if all.count > Self.limit {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
-                    } label: {
-                        Text(expanded ? "Weniger zeigen" : "+ \(all.count - Self.limit) weitere")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(Theme.green)
-                            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
                 }
             }
-            .padding(.top, 4)
+            if !all.isEmpty {
+                if !questions.isEmpty {
+                    Divider().padding(.top, 6)
+                    subLabel("Erledigt", icon: "checkmark.circle", color: Theme.muted)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(shown) { result in
+                        ClaudeRow(title: result.task.title,
+                                  comment: result.lastComment.map(ClaudeText.line),
+                                  when: claudeWhen(result.completed),
+                                  project: result.task.project,
+                                  isNew: todoist.isNew(result),
+                                  hint: "Rückmeldung") {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            todoist.markSeen(result)
+                            detail = .result(result)
+                        }
+                    }
+                    if all.count > Self.limit {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+                        } label: {
+                            Text(expanded ? "Weniger zeigen" : "+ \(all.count - Self.limit) weitere")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(Theme.green)
+                                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, questions.isEmpty ? 4 : 0)
+            }
             if let problem = todoist.resultsProblem {
                 Text(problemText(problem))
                     .font(.system(size: 12))
@@ -62,9 +122,26 @@ struct VonClaudeCard: View {
                     .padding(.top, 6)
             }
         }
-        .sheet(item: $detail) { result in
-            TaskDetailView(task: result.task, today: today, todoist: todoist, allowMove: false, result: result)
+        .sheet(item: $detail) { item in
+            switch item {
+            case .result(let result):
+                TaskDetailView(task: result.task, today: today, todoist: todoist, allowMove: false, result: result)
+            case .question(let question):
+                TaskDetailView(task: question.task, today: today, todoist: todoist, allowMove: false,
+                               question: true)
+            }
         }
+    }
+
+    private func subLabel(_ text: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
+            Text(text)
+                .font(.system(size: 13, weight: .bold))
+        }
+        .foregroundStyle(color)
+        .padding(.top, 8)
     }
 
     private func problemText(_ problem: String) -> String {
@@ -76,36 +153,16 @@ struct VonClaudeCard: View {
     }
 }
 
-/// Eine Rückmeldung: grüner Punkt, wenn neu; Titel; letzter Kommentar auf zwei Zeilen;
-/// rechts Erledigungszeit und Projekt.
-private struct ResultRow: View {
-    let result: ClaudeResult
+/// Eine Zeile der Karte: grüner Punkt, wenn neu; Titel; letzter Kommentar auf zwei Zeilen
+/// (ohne „Claude:“); rechts Zeit und Projekt.
+private struct ClaudeRow: View {
+    let title: String
+    let comment: String?
+    let when: String?
+    let project: String
     let isNew: Bool
-    let today: Date
+    let hint: String
     var open: () -> Void
-
-    private var when: String {
-        let calendar = Calendar.current
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "de_DE")
-        if calendar.isDateInToday(result.completed) {
-            formatter.dateFormat = "'heute,' HH:mm"
-        } else if calendar.isDateInYesterday(result.completed) {
-            formatter.dateFormat = "'gestern,' HH:mm"
-        } else {
-            formatter.dateFormat = "EE, d.M."
-        }
-        return formatter.string(from: result.completed)
-    }
-
-    /// Kommentar als schlichter Text: Markdown wie **fett** und Links ohne Zeichen.
-    private var commentText: String? {
-        guard let text = result.lastComment else { return nil }
-        let plain = (try? AttributedString(markdown: text,
-                                          options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            .map { String($0.characters) } ?? text
-        return plain.replacingOccurrences(of: "\n", with: " ")
-    }
 
     var body: some View {
         Button(action: open) {
@@ -116,11 +173,11 @@ private struct ResultRow: View {
                     .padding(.top, 7)
                     .frame(width: 14, alignment: .leading)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(result.task.title)
+                    Text(title)
                         .font(.system(size: 15, weight: isNew ? .semibold : .regular))
                         .foregroundStyle(Theme.ink)
                         .lineLimit(1)
-                    if let comment = commentText {
+                    if let comment {
                         Text(comment)
                             .font(.system(size: 13))
                             .foregroundStyle(Theme.muted)
@@ -133,11 +190,13 @@ private struct ResultRow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text(when)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.muted)
-                    if !result.task.project.isEmpty {
-                        Text(result.task.project)
+                    if let when {
+                        Text(when)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    if !project.isEmpty {
+                        Text(project)
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
@@ -151,6 +210,6 @@ private struct ResultRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
-        .accessibilityHint(isNew ? "Neu. Öffnet die Rückmeldung" : "Öffnet die Rückmeldung")
+        .accessibilityHint(isNew ? "Neu. \(hint) öffnen" : "\(hint) öffnen")
     }
 }
