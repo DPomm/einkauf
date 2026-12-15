@@ -8,6 +8,8 @@
 #   App/      Einstieg der App „Cockpit“ und Symbol.
 #   Shared/   Teile, die App und Live-Aktivität gemeinsam nutzen.
 #   Widget/   Live-Aktivität auf dem Sperrbildschirm.
+#   Anhang/   Seit Build 19: Foto/PDF vorbereiten (verkleinern, Größe prüfen). App und Teilen-Erweiterung.
+#   Share/    Seit Build 19: Teilen-Erweiterung „An Claude“ (PDF oder Foto aus anderen Apps).
 #
 # Der interne Name „Einkauf“ und die Kennung de.einkaufsliste.einkauf bleiben,
 # damit iloader die bestehende App ersetzt (keine neue App-ID).
@@ -33,6 +35,7 @@ targets:
       - App
       - Einkauf
       - Cockpit
+      - Anhang
       - Shared
     info:
       path: App/Info.plist
@@ -58,6 +61,7 @@ targets:
         GENERATE_INFOPLIST_FILE: "NO"
     dependencies:
       - target: EinkaufWidget
+      - target: EinkaufShare
     scheme: {}
   EinkaufWidget:
     type: app-extension
@@ -77,4 +81,30 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: de.einkaufsliste.einkauf.widget
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) WIDGET_EXTENSION
+        GENERATE_INFOPLIST_FILE: "NO"
+  # Seit Build 19: „Teilen“ aus anderen Apps (PDF oder Foto) direkt an Claude. Eigener Schlüsselbund-Eintrag,
+  # keine App-Gruppe. Dritte Kennung: de.einkaufsliste.einkauf.share.
+  EinkaufShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Share
+      - Anhang
+      - path: Shared/Theme.swift
+    info:
+      path: Share/Info.plist
+      properties:
+        CFBundleDisplayName: An Claude
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 1
+              NSExtensionActivationSupportsFileWithMaxCount: 1
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: de.einkaufsliste.einkauf.share
         GENERATE_INFOPLIST_FILE: "NO"
