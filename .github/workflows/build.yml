@@ -4,14 +4,45 @@ on:
   push:
     branches: [main]
   workflow_dispatch: {}
+  # Seit 15.12.2026: alle zwei Stunden ein neuer Versuch, solange GitHub keinen Mac zuteilt.
+  # Gebaut wird dabei nur, wenn es für den aktuellen Stand von main noch kein Release gibt.
+  schedule:
+    - cron: '17 */2 * * *'
+
+# Nie zwei Bauläufe gleichzeitig; ein neuer wartet, bis der vorige fertig ist.
+concurrency:
+  group: app-bauen
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
+  # Läuft auf Linux (dort gibt es keinen Engpass). Beim Zeitplan nur bauen, wenn der Stand noch kein Release hat.
+  pruefen:
+    runs-on: ubuntu-latest
+    outputs:
+      bauen: ${{ steps.p.outputs.bauen }}
+    steps:
+      - id: p
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "bauen=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if gh api "repos/${{ github.repository }}/tags?per_page=100" --jq '.[] | select(.name | startswith("build-")) | .commit.sha' | grep -qx "${{ github.sha }}"; then
+            echo "Für ${{ github.sha }} gibt es schon ein Release, nichts zu tun."
+            echo "bauen=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "bauen=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
-    # 15.12.2026: wieder Intel-Mac (GitHub meldet Engpass bei macOS arm64).
-    runs-on: macos-15-intel
+    needs: pruefen
+    if: needs.pruefen.outputs.bauen == 'true'
+    # 15.12.2026: macos-14. macos-15 (arm64) und macos-15-intel wurden seit 14.12. nachmittags nicht zugeteilt.
+    runs-on: macos-14
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
