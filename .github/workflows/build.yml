@@ -68,6 +68,24 @@ jobs:
             build | tee build.log | grep -E "error:|warning: .*Swift|BUILD" || true
           test -d build/Build/Products/Release-iphoneos/Einkauf.app
 
+      - name: Entitlements einbetten (App-Gruppe, ad-hoc signiert)
+        run: |
+          set -eo pipefail
+          APP=build/Build/Products/Release-iphoneos/Einkauf.app
+          # Erweiterungen zuerst, die App zuletzt. Nur Widget und App bekommen die App-Gruppe.
+          for X in "$APP"/PlugIns/*.appex; do
+            case "$X" in
+              *EinkaufWidget.appex) codesign --force --sign - --entitlements Entitlements/Widget.entitlements "$X" ;;
+              *) codesign --force --sign - "$X" ;;
+            esac
+          done
+          codesign --force --sign - --entitlements Entitlements/App.entitlements "$APP"
+          codesign -d --entitlements :- "$APP" > app-ent.txt 2>&1
+          codesign -d --entitlements :- "$APP/PlugIns/EinkaufWidget.appex" > widget-ent.txt 2>&1
+          cat app-ent.txt widget-ent.txt
+          grep -q "group.de.einkaufsliste.einkauf" app-ent.txt
+          grep -q "group.de.einkaufsliste.einkauf" widget-ent.txt
+
       - name: IPA packen
         run: |
           mkdir Payload

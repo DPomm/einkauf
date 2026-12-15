@@ -70,13 +70,17 @@ struct RootView: View {
         .foregroundStyle(Theme.ink)
         .preferredColorScheme(.light)
         .task {
+            WidgetProbe.update()
             // Erst Erinnerungen, dann Kalender: so kommen die beiden Erlaubnis-Fragen nacheinander.
             await controller.setup()
             await calendar.setup()
             await todoist.reload()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await reloadAll() } }
+            if phase == .active {
+                WidgetProbe.update()
+                Task { await reloadAll() }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
             Task { await reloadAll() }

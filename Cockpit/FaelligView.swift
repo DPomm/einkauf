@@ -1016,6 +1016,14 @@ struct SettingsView: View {
                          : "Einmalig nötig. Den Schlüssel findest du in Todoist unter Einstellungen → Integrationen → Entwickler → API-Token. Er wird nur im Schlüsselbund dieses iPhones gespeichert.")
                 }
 
+                Section {
+                    Text(WidgetProbe.statusText)
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(Theme.muted)
+                } header: {
+                    Text("Widget-Gruppe (Test)")
+                }
+
                 Section("Kalender") {
                     if calendar.access == .granted {
                         NavigationLink("Kalender auswählen") {
