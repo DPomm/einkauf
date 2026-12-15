@@ -41,8 +41,8 @@ jobs:
   build:
     needs: pruefen
     if: needs.pruefen.outputs.bauen == 'true'
-    # 15.12.2026: macos-14. macos-15 (arm64) und macos-15-intel wurden seit 14.12. nachmittags nicht zugeteilt.
-    runs-on: macos-14
+    # 15.12.2026: macos-26. macos-15 (arm64) und macos-15-intel wurden seit 14.12. nachmittags nicht zugeteilt, macos-14 gibt es nicht mehr.
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
