@@ -416,6 +416,8 @@ struct TaskDetailView: View {
     @State private var commentsLoaded = false
     @State private var commentsError: String?
     @State private var draft = ""
+    /// Seit Build 19: Foto oder PDF zum Kommentar (höchstens eins).
+    @State private var attachment: PendingAttachment?
     @State private var handOver = false
     @State private var sending = false
     @State private var sendError: String?
@@ -431,6 +433,8 @@ struct TaskDetailView: View {
     @State private var openError: String?
 
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// Es gibt etwas zu senden: Text oder Anhang.
+    private var hasContent: Bool { !trimmedDraft.isEmpty || attachment != nil }
     private var isWithClaude: Bool { handedOver || TodoistClient.isForClaude(task.labels) }
 
     private func day(plus days: Int) -> Date {
@@ -516,18 +520,20 @@ struct TaskDetailView: View {
 
     private func send() {
         let text = trimmedDraft
-        guard !sending, !text.isEmpty else { return }
+        guard !sending, hasContent else { return }
         sending = true
         sendError = nil
         commentFocused = false
+        let sentAttachment = attachment
         if let result {
-            sendBack(text, result: result)
+            sendBack(text, attachment: sentAttachment, result: result)
             return
         }
         let wantsHandOver = handOver && !isWithClaude
         Task {
             do {
                 let comment = try await todoist.sendComment(text, to: task, handOver: wantsHandOver,
+                                                            attachment: sentAttachment,
                                                             uuid: commentId, labelUuid: labelId)
                 comments.append(comment)
                 if wantsHandOver { handedOver = true }
@@ -554,10 +560,11 @@ struct TaskDetailView: View {
     }
 
     /// „Zurück an Claude“. Schließt die Ansicht, sobald die Aufgabe wieder offen ist.
-    private func sendBack(_ text: String, result: ClaudeResult) {
+    private func sendBack(_ text: String, attachment sentAttachment: PendingAttachment?, result: ClaudeResult) {
         Task {
             do {
-                try await todoist.sendBack(text, for: result, reopenUuid: labelId, noteUuid: commentId)
+                try await todoist.sendBack(text, for: result, attachment: sentAttachment,
+                                           reopenUuid: labelId, noteUuid: commentId)
                 finishSend()
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 dismiss()
@@ -588,6 +595,7 @@ struct TaskDetailView: View {
 
     private func finishSend() {
         draft = ""
+        attachment = nil
         handOver = false
         sending = false
         newIds()
@@ -716,6 +724,7 @@ struct TaskDetailView: View {
                 .lineLimit(2...8)
                 .focused($commentFocused)
                 .disabled(sending)
+            AttachControl(attachment: $attachment, disabled: sending)
             if !isWithClaude && result == nil {
                 Toggle(isOn: $handOver) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -734,15 +743,15 @@ struct TaskDetailView: View {
                     } else if result != nil {
                         Label("Zurück an Claude", systemImage: "arrow.uturn.backward.circle.fill")
                             .fontWeight(.bold)
-                            .foregroundStyle(trimmedDraft.isEmpty ? Theme.faded : Theme.green)
+                            .foregroundStyle(hasContent ? Theme.green : Theme.faded)
                     } else {
                         Label("Senden", systemImage: "arrow.up.circle.fill")
                             .fontWeight(.bold)
-                            .foregroundStyle(trimmedDraft.isEmpty ? Theme.faded : Theme.green)
+                            .foregroundStyle(hasContent ? Theme.green : Theme.faded)
                     }
                 }
             }
-            .disabled(sending || trimmedDraft.isEmpty)
+            .disabled(sending || !hasContent)
             if let sendError {
                 Text(sendError)
                     .font(.system(size: 14))
@@ -854,7 +863,7 @@ struct TaskDetailView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Fertig") {
-                        if trimmedDraft.isEmpty && !sending {
+                        if !hasContent && !sending {
                             dismiss()
                         } else {
                             confirmDiscard = true
@@ -876,7 +885,7 @@ struct TaskDetailView: View {
         .tint(Theme.ink)
         .preferredColorScheme(.light)
         // Kein versehentliches Wegwischen, wenn ein Kommentar angefangen ist.
-        .interactiveDismissDisabled(sending || !trimmedDraft.isEmpty)
+        .interactiveDismissDisabled(sending || hasContent)
     }
 }
 

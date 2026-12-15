@@ -48,6 +48,7 @@ targets:
         NSRemindersUsageDescription: Die App liest und hakt die Artikel deiner Laden-Listen ab.
         NSCalendarsFullAccessUsageDescription: Die Seite „Heute“ zeigt deine Termine von heute aus den Kalendern, die du auswählst. Die App ändert nichts im Kalender.
         NSCalendarsUsageDescription: Die Seite „Heute“ zeigt deine Termine von heute aus den Kalendern, die du auswählst.
+        NSCameraUsageDescription: Die App fotografiert Briefe und Unterlagen, die du an einen Todoist-Kommentar hängst.
         NSLocationWhenInUseUsageDescription: Die App erkennt deine Stammläden und erinnert dich dort an die Einkaufsliste.
         NSLocationAlwaysAndWhenInUseUsageDescription: Damit die App dich auch bei geschlossener App am Laden an die Einkaufsliste erinnern kann, bitte „Immer“ erlauben.
     settings:

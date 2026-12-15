@@ -199,6 +199,8 @@ struct NewTaskDraft {
     var forClaude: Bool
     /// Seit Build 15: Kommentar, der gleich mit angelegt wird (leer = keiner).
     var comment: String = ""
+    /// Seit Build 19: Foto oder PDF, das mit dem Kommentar kommt (höchstens eins).
+    var attachment: PendingAttachment? = nil
 }
 
 /// Todoist-Schlüssel im Schlüsselbund. Verlässt das iPhone nicht (kein iCloud-Abgleich).
@@ -248,6 +250,9 @@ enum TodoistError: Error {
     /// Seit Build 16 („Zurück an Claude“).
     case reopenFailed
     case commentMissing
+    /// Seit Build 19 (Anhänge).
+    case tooLarge
+    case uploadFailed
 
     var text: String {
         switch self {
@@ -259,6 +264,8 @@ enum TodoistError: Error {
         case .labelFailed: return "Kommentar gesendet, aber @für-claude wurde nicht gesetzt."
         case .reopenFailed: return "Kommentar gesendet, aber die Aufgabe wurde nicht wieder geöffnet."
         case .commentMissing: return "Wieder geöffnet, aber der Kommentar fehlt."
+        case .tooLarge: return "Die Datei ist zu groß. Todoist (Gratis) nimmt höchstens 5 MB je Anhang."
+        case .uploadFailed: return "Der Anhang konnte nicht hochgeladen werden."
         }
     }
 }
@@ -496,11 +503,13 @@ struct TodoistClient {
 
     /// „Zurück an Claude“: öffnet die erledigte Aufgabe wieder (item_uncomplete) und hängt den
     /// Kommentar an (note_add), beides in einem Aufruf mit festen Kennungen. Das Etikett @für-claude bleibt.
-    func sendBack(_ taskId: String, text: String, reopenUuid: String, noteUuid: String) async throws {
+    func sendBack(_ taskId: String, text: String, attachment: PendingAttachment? = nil,
+                  reopenUuid: String, noteUuid: String) async throws {
+        let file = try await uploadIfNeeded(attachment)
         let commands: [[String: Any]] = [
             ["type": "item_uncomplete", "uuid": reopenUuid, "args": ["id": taskId]],
             ["type": "note_add", "uuid": noteUuid, "temp_id": "notiz-" + noteUuid,
-             "args": ["item_id": taskId, "content": text]]
+             "args": Self.noteArgs(item: taskId, content: Self.noteContent(text, file: file), file: file)]
         ]
         let object = try await sync(commands)
         let status = object["sync_status"] as? [String: Any]
@@ -591,11 +600,13 @@ struct TodoistClient {
         if let project = draft.projectId { args["project_id"] = project }
         if draft.forClaude { args["labels"] = [Self.claudeLabel] }
         if let raw { args["due"] = ["date": raw] }
+        // Anhang zuerst hochladen: Schlägt das fehl, wird noch keine Aufgabe angelegt.
+        let file = try await uploadIfNeeded(draft.attachment)
         var commands: [[String: Any]] = [["type": "item_add", "uuid": uuid, "temp_id": tempId, "args": args]]
-        let comment = draft.comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let comment = Self.noteContent(draft.comment, file: file)
         if !comment.isEmpty {
             commands.append(["type": "note_add", "uuid": noteUuid, "temp_id": "notiz-" + noteUuid,
-                             "args": ["item_id": tempId, "content": comment]])
+                             "args": Self.noteArgs(item: tempId, content: comment, file: file)])
         }
         let object = try await sync(commands)
         let status = object["sync_status"] as? [String: Any]
@@ -640,11 +651,13 @@ struct TodoistClient {
 
     /// Schreibt einen Kommentar (note_add). Mit `labels` werden die Etiketten der Aufgabe im selben Zug
     /// ersetzt (item_update), z. B. um @für-claude zu setzen. Feste Kennungen wie beim Anlegen.
-    func addComment(to taskId: String, text: String, uuid: String,
+    func addComment(to taskId: String, text: String, attachment: PendingAttachment? = nil, uuid: String,
                     labels: [String]?, labelUuid: String) async throws -> TaskComment {
         let tempId = "notiz-" + uuid
+        let file = try await uploadIfNeeded(attachment)
+        let content = Self.noteContent(text, file: file)
         var commands: [[String: Any]] = [["type": "note_add", "uuid": uuid, "temp_id": tempId,
-                                          "args": ["item_id": taskId, "content": text]]]
+                                          "args": Self.noteArgs(item: taskId, content: content, file: file)]]
         if let labels {
             commands.append(["type": "item_update", "uuid": labelUuid, "args": ["id": taskId, "labels": labels]])
         }
@@ -653,7 +666,92 @@ struct TodoistClient {
         guard (status?[uuid] as? String) == "ok" else { throw TodoistError.rejected }
         if labels != nil, (status?[labelUuid] as? String) != "ok" { throw TodoistError.labelFailed }
         let id = (object["temp_id_mapping"] as? [String: Any])?[tempId] as? String ?? tempId
-        return TaskComment(id: id, text: text, posted: Date(), attachment: nil)
+        return TaskComment(id: id, text: content, posted: Date(), attachment: Self.shown(file))
+    }
+
+    // MARK: Anhänge (Build 19)
+
+    private struct UploadDTO: Decodable {
+        let fileUrl: String?
+        let fileName: String?
+        let fileSize: Int?
+        let fileType: String?
+        let resourceType: String?
+        let uploadState: String?
+    }
+
+    /// Text des Kommentars. Ohne Text, aber mit Anhang, trägt der Kommentar den Dateinamen.
+    static func noteContent(_ text: String, file: UploadedFile?) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty, let file { return file.name }
+        return trimmed
+    }
+
+    /// Argumente für `note_add`; mit Anhang als `file_attachment` (Angaben aus der Antwort von /uploads).
+    static func noteArgs(item: String, content: String, file: UploadedFile?) -> [String: Any] {
+        var args: [String: Any] = ["item_id": item, "content": content]
+        if let file {
+            args["file_attachment"] = ["file_name": file.name,
+                                       "file_size": file.size,
+                                       "file_type": file.type,
+                                       "file_url": file.url,
+                                       "resource_type": "file"]
+        }
+        return args
+    }
+
+    /// Anhang so, wie ihn die Kommentarliste zeigt (die Datei lädt erst beim Antippen).
+    static func shown(_ file: UploadedFile?) -> TaskComment.Attachment? {
+        guard let file, let url = URL(string: file.url) else { return nil }
+        return TaskComment.Attachment(name: file.name, type: file.type, url: url, isFile: true)
+    }
+
+    private func uploadIfNeeded(_ attachment: PendingAttachment?) async throws -> UploadedFile? {
+        guard let attachment else { return nil }
+        return try await upload(attachment)
+    }
+
+    /// Lädt die Datei zu Todoist hoch (POST /uploads, multipart). Das Ergebnis bleibt am Anhang:
+    /// Klappt danach nur der Kommentar nicht, lädt ein zweiter Versuch nicht noch einmal hoch.
+    func upload(_ attachment: PendingAttachment) async throws -> UploadedFile {
+        if let done = attachment.uploaded { return done }
+        guard attachment.data.count <= AttachmentPrep.limit else { throw TodoistError.tooLarge }
+        guard let url = URL(string: Self.base + "/uploads") else { throw TodoistError.network }
+        let boundary = "cockpit-" + UUID().uuidString
+        let fileName = attachment.name
+            .replacingOccurrences(of: "\"", with: "'")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        var body = Data()
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(attachment.mime)\r\n\r\n".utf8))
+        body.append(attachment.data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        var request = URLRequest(url: url, timeoutInterval: 120)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.upload(for: request, from: body)
+        } catch {
+            throw TodoistError.network
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 401 { throw TodoistError.unauthorized }
+        if code == 413 { throw TodoistError.tooLarge }
+        guard (200..<300).contains(code) else { throw TodoistError.http(code) }
+        guard let dto = try? Self.decoder.decode(UploadDTO.self, from: data),
+              let link = dto.fileUrl, !link.isEmpty else { throw TodoistError.uploadFailed }
+        let file = UploadedFile(url: link,
+                                name: dto.fileName ?? attachment.name,
+                                size: dto.fileSize ?? attachment.data.count,
+                                type: dto.fileType ?? attachment.mime)
+        attachment.uploaded = file
+        return file
     }
 
     /// Lädt einen Anhang in einen Zwischenordner, damit die Vorschau ihn zeigen kann.
@@ -1011,11 +1109,12 @@ final class TodoistModel: ObservableObject {
     /// „Zurück an Claude“: Kommentar anhängen und die Aufgabe wieder öffnen.
     /// Sie verschwindet aus „Von Claude“ und steht wieder oben in „Für Claude“.
     /// Wirft den Fehler weiter, damit der Text stehen bleibt.
-    func sendBack(_ text: String, for result: ClaudeResult, reopenUuid: String, noteUuid: String) async throws {
+    func sendBack(_ text: String, for result: ClaudeResult, attachment: PendingAttachment? = nil,
+                  reopenUuid: String, noteUuid: String) async throws {
         guard let token = TodoistKeychain.read() else { throw TodoistError.unauthorized }
         var failure: TodoistError?
         do {
-            try await TodoistClient(token: token).sendBack(result.task.id, text: text,
+            try await TodoistClient(token: token).sendBack(result.task.id, text: text, attachment: attachment,
                                                            reopenUuid: reopenUuid, noteUuid: noteUuid)
         } catch TodoistError.commentMissing {
             failure = .commentMissing
@@ -1023,7 +1122,10 @@ final class TodoistModel: ObservableObject {
         results.removeAll { $0.id == result.id }
         if !claudeTasks.contains(where: { $0.id == result.id }) { claudeTasks.insert(result.task, at: 0) }
         if failure == nil {
-            noteOwnComment(TaskComment(id: noteUuid, text: text, posted: Date(), attachment: nil),
+            noteOwnComment(TaskComment(id: noteUuid,
+                                       text: TodoistClient.noteContent(text, file: attachment?.uploaded),
+                                       posted: Date(),
+                                       attachment: TodoistClient.shown(attachment?.uploaded)),
                            on: result.id, previousCount: result.commentCount)
         }
         saveCache(date: updated ?? Date())
@@ -1254,7 +1356,7 @@ final class TodoistModel: ObservableObject {
 
     /// Schreibt einen Kommentar. Mit `handOver` wird zugleich @für-claude gesetzt; die Aufgabe wandert
     /// dann aus „Fällig“ in die Liste „Für Claude“. Wirft den Fehler weiter, damit der Text stehen bleibt.
-    func sendComment(_ text: String, to task: DueTask, handOver: Bool,
+    func sendComment(_ text: String, to task: DueTask, handOver: Bool, attachment: PendingAttachment? = nil,
                      uuid: String, labelUuid: String) async throws -> TaskComment {
         guard let token = TodoistKeychain.read() else { throw TodoistError.unauthorized }
         let current = tasks.first { $0.id == task.id } ?? claudeTasks.first { $0.id == task.id } ?? task
@@ -1262,7 +1364,8 @@ final class TodoistModel: ObservableObject {
         if handOver && !TodoistClient.isForClaude(current.labels) {
             newLabels = current.labels + [TodoistClient.claudeLabel]
         }
-        let comment = try await TodoistClient(token: token).addComment(to: task.id, text: text, uuid: uuid,
+        let comment = try await TodoistClient(token: token).addComment(to: task.id, text: text,
+                                                                      attachment: attachment, uuid: uuid,
                                                                       labels: newLabels, labelUuid: labelUuid)
         if let newLabels {
             let after = current.relabeled(newLabels)

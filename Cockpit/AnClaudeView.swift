@@ -65,6 +65,8 @@ struct AnClaudeView: View {
     @FocusState private var focused: Bool
     @State private var target: QuickTarget = .claude
     @State private var text = ""
+    /// Seit Build 19: Foto oder PDF, das als Kommentar an die Aufgabe geht (nicht beim Einkauf).
+    @State private var attachment: PendingAttachment?
     @State private var shop: String
     @State private var due: QuickDue = .today
     @State private var customDay: Date
@@ -214,7 +216,8 @@ struct AnClaudeView: View {
                                  time: due == .custom ? customTime : nil,
                                  projectId: projectId,
                                  forClaude: target == .claude,
-                                 comment: parts.comment)
+                                 comment: parts.comment,
+                                 attachment: attachment)
         Task {
             do {
                 let message = try await todoist.create(draft, uuid: commandId, noteUuid: noteCommandId,
@@ -278,6 +281,9 @@ struct AnClaudeView: View {
                         .disabled(busy)
                     if !trimmed.isEmpty {
                         preview
+                    }
+                    if target != .einkauf {
+                        AttachControl(attachment: $attachment, disabled: busy)
                     }
                 } footer: {
                     Text(footer)
@@ -359,7 +365,7 @@ struct AnClaudeView: View {
         .tint(Theme.ink)
         .preferredColorScheme(.light)
         // Kein versehentliches Wegwischen, wenn schon etwas eingetippt oder diktiert ist.
-        .interactiveDismissDisabled(busy || !trimmed.isEmpty)
+        .interactiveDismissDisabled(busy || !trimmed.isEmpty || attachment != nil)
     }
 
     private var footer: String {
@@ -394,6 +400,10 @@ struct AnClaudeView: View {
                 (Text("Titel: ").bold().foregroundColor(Theme.ink) + Text(parts.title))
                 if !parts.comment.isEmpty {
                     Text("Ganzer Text geht als Kommentar an die Aufgabe.")
+                }
+                if attachment != nil {
+                    Text(parts.comment.isEmpty ? "Der Anhang geht als Kommentar an die Aufgabe."
+                                               : "Der Anhang geht mit dem Kommentar an die Aufgabe.")
                 }
             }
             .font(.system(size: 13))
