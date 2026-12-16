@@ -1017,11 +1017,11 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Text(WidgetProbe.statusText)
+                    Text(WidgetBridge.statusText)
                         .font(.system(size: 13, design: .monospaced))
                         .foregroundStyle(Theme.muted)
                 } header: {
-                    Text("Widget-Gruppe (Test)")
+                    Text("Widget")
                 }
 
                 Section("Kalender") {

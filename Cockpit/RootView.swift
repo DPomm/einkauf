@@ -70,17 +70,26 @@ struct RootView: View {
         .foregroundStyle(Theme.ink)
         .preferredColorScheme(.light)
         .task {
-            WidgetProbe.update()
             // Erst Erinnerungen, dann Kalender: so kommen die beiden Erlaubnis-Fragen nacheinander.
             await controller.setup()
             await calendar.setup()
             await todoist.reload()
+            await publishWidget()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
-                WidgetProbe.update()
                 Task { await reloadAll() }
+            } else if phase == .background {
+                Task { await publishWidget() }
             }
+        }
+        // Seit Build 20: Stand für das Widget „Cockpit“ schreiben, sobald sich eine Zahl oder ein Termin ändert,
+        // und nach jedem Laden von Todoist (auch wenn sich nichts geändert hat, damit „Stand“ stimmt).
+        .onChange(of: widgetContent) { _, _ in
+            Task { await publishWidget() }
+        }
+        .onChange(of: todoist.updated) { _, _ in
+            Task { await publishWidget() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
             Task { await reloadAll() }
@@ -122,6 +131,18 @@ struct RootView: View {
         await controller.reload()
         await calendar.reload()
         await todoist.reload()
+        await publishWidget()
+    }
+
+    /// Was das Widget „Cockpit“ gerade zeigen würde (Zahlen wie in den Karten auf „Heute“).
+    @MainActor
+    private var widgetContent: WidgetContent {
+        WidgetBridge.content(todoist: todoist, calendar: calendar, shopping: controller)
+    }
+
+    @MainActor
+    private func publishWidget() {
+        WidgetBridge.publish(widgetContent)
     }
 }
 

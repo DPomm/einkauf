@@ -12,6 +12,8 @@ struct DayEvent: Identifiable, Hashable {
     let calendarColor: Color
     let allDay: Bool
     let start: Date
+    /// Seit Build 20: Ende des Termins (für das Widget).
+    let end: Date
     /// Schon vorbei: wird blasser gezeigt.
     let past: Bool
 }
@@ -140,6 +142,7 @@ final class CalendarModel: ObservableObject {
                 calendarColor: Color(cgColor: event.calendar?.cgColor ?? UIColor.gray.cgColor),
                 allDay: allDay,
                 start: start,
+                end: event.endDate ?? start,
                 past: !allDay && event.endDate <= now)
         }
         .sorted { lhs, rhs in

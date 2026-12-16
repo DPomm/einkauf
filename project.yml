@@ -7,7 +7,7 @@
 #   Cockpit/  Tab-Leiste, Heute, Projekte und alles Spätere. Baut auf Einkauf auf.
 #   App/      Einstieg der App „Cockpit“ und Symbol.
 #   Shared/   Teile, die App und Live-Aktivität gemeinsam nutzen.
-#   Widget/   Live-Aktivität auf dem Sperrbildschirm.
+#   Widget/   Live-Aktivität auf dem Sperrbildschirm und (seit Build 20) das Widget „Cockpit“.
 #   Anhang/   Seit Build 19: Foto/PDF vorbereiten (verkleinern, Größe prüfen). App und Teilen-Erweiterung.
 #   Share/    Seit Build 19: Teilen-Erweiterung „An Claude“ (PDF oder Foto aus anderen Apps).
 #

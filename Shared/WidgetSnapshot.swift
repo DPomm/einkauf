@@ -1,6 +1,7 @@
 import Foundation
 
 /// Seit Build 20a: gemeinsamer Speicher von App und Widget über eine App-Gruppe.
+/// Seit Build 20: Der Stand für das Widget „Cockpit“ (`WidgetSnapshot`).
 /// Nur App und Widget nutzen diese Datei (nicht die Teilen-Erweiterung).
 enum AppGroup {
     static let preferred = "group.de.einkaufsliste.einkauf"
@@ -39,14 +40,37 @@ enum AppGroup {
     }
 }
 
-/// Der Stand, den die App für das Widget ablegt. In 20a nur eine Zahl und die Uhrzeit.
+/// Art (Kennung) des Widgets „Cockpit“. App und Widget nutzen denselben Wert.
+enum WidgetKinds {
+    static let cockpit = "CockpitWidget"
+}
+
+/// Ein Termin von heute (nur mit Uhrzeit, keine ganztägigen) für die Anzeige im Widget.
+struct WidgetEvent: Codable, Equatable {
+    var title: String
+    /// „09:00“ oder „bis 11:00“ (wenn der Termin gestern begann).
+    var timeText: String
+    var start: Date
+    var end: Date
+}
+
+/// Was das Widget zeigt. nil bei den Zahlen heißt: unbekannt (kein Todoist-Schlüssel oder noch nicht geladen).
+struct WidgetContent: Codable, Equatable {
+    var faellig: Int?
+    var rueckfragen: Int?
+    var events: [WidgetEvent]
+    /// Fertige Einkaufszeile, z. B. „Rewe · 7 offen“.
+    var shopText: String
+}
+
+/// Der Stand, den die App für das Widget ablegt: Inhalt und Zeitpunkt, an dem die App ihn geschrieben hat.
 struct WidgetSnapshot: Codable, Equatable {
-    var count: Int
+    var content: WidgetContent
     var stand: Date
 }
 
 enum WidgetStore {
-    private static let key = "widget.snapshot.v1"
+    private static let key = "widget.snapshot.v2"
 
     private static var defaults: UserDefaults? {
         guard let id = AppGroup.id else { return nil }

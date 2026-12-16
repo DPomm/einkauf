@@ -7,7 +7,7 @@ import WidgetKit
 struct EinkaufWidgetBundle: WidgetBundle {
     var body: some Widget {
         EinkaufLiveActivity()
-        CockpitProbeWidget()
+        CockpitWidget()
     }
 }
 
