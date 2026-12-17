@@ -23,12 +23,16 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var calendar = CalendarModel()
     @StateObject private var todoist = TodoistModel()
+    /// Seit Build 21: Einkaufswünsche aus Todoist (@einkauf).
+    @ObservedObject private var eingang = EinkaufEingang.shared
     @State private var keyboardShown = false
     /// Seit Build 18: Fenster hinter dem Plus-Knopf, Einstellungen (ohne Todoist-Schlüssel), Bestätigung.
     @State private var quickOpen = false
     @State private var settingsOpen = false
     @State private var toast: String?
     @State private var toastTask: Task<Void, Never>?
+    /// Seit Build 21: „Rückgängig“ im Hinweis (Einkauf aus Todoist).
+    @State private var toastUndo: EinkaufEingang.Announcement?
 
     var body: some View {
         Group {
@@ -47,7 +51,7 @@ struct RootView: View {
             // damit das Eingabefeld direkt über der Tastatur sitzt.
             VStack(spacing: 0) {
                 if let toast {
-                    ToastView(text: toast)
+                    ToastView(text: toast, undo: toastUndoAction)
                         .padding(.horizontal, 16)
                         .padding(.bottom, 10)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -74,6 +78,7 @@ struct RootView: View {
             await controller.setup()
             await calendar.setup()
             await todoist.reload()
+            await eingang.run(silent: false)
             await publishWidget()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -90,6 +95,12 @@ struct RootView: View {
         }
         .onChange(of: todoist.updated) { _, _ in
             Task { await publishWidget() }
+        }
+        // Seit Build 21: „Aus Todoist: 3 Artikel → Rewe“ mit Rückgängig, etwa 6 Sekunden.
+        .onChange(of: eingang.announcement) { _, announcement in
+            guard let announcement else { return }
+            showToast(announcement.text, seconds: 6, undo: announcement)
+            eingang.clearAnnouncement()
         }
         .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
             Task { await reloadAll() }
@@ -116,14 +127,34 @@ struct RootView: View {
     }
 
     /// Grüner Hinweis über der Tab-Leiste, etwa 4 Sekunden, auf jeder Seite.
-    private func showToast(_ text: String) {
+    /// Seit Build 21 auf Wunsch länger und mit „Rückgängig“.
+    private func showToast(_ text: String, seconds: UInt64 = 4, undo: EinkaufEingang.Announcement? = nil) {
         toastTask?.cancel()
         toast = text
+        toastUndo = undo
         UIAccessibility.post(notification: .announcement, argument: text)
         toastTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
             toast = nil
+            toastUndo = nil
+        }
+    }
+
+    /// Knopf „Rückgängig“ im Hinweis, nur wenn der Hinweis vom Einkauf aus Todoist stammt.
+    private var toastUndoAction: (() -> Void)? {
+        guard let pending = toastUndo else { return nil }
+        return { undoEinkauf(pending) }
+    }
+
+    /// „Rückgängig“ im Hinweis: Artikel wieder aus der Liste, Aufgabe in Todoist wieder offen.
+    private func undoEinkauf(_ announcement: EinkaufEingang.Announcement) {
+        toastTask?.cancel()
+        toast = nil
+        toastUndo = nil
+        Task {
+            await eingang.undo(announcement)
+            showToast("Zurückgenommen · Aufgabe wieder offen")
         }
     }
 
@@ -131,6 +162,7 @@ struct RootView: View {
         await controller.reload()
         await calendar.reload()
         await todoist.reload()
+        await eingang.run(silent: false)
         await publishWidget()
     }
 
@@ -269,6 +301,8 @@ struct InfoCard<Content: View>: View {
 
 struct ToastView: View {
     let text: String
+    /// Seit Build 21: Knopf „Rückgängig“ rechts (nur beim Einkauf aus Todoist).
+    var undo: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 10) {
@@ -278,12 +312,23 @@ struct ToastView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .lineLimit(2)
             Spacer(minLength: 0)
+            if let undo {
+                Button(action: undo) {
+                    Text("Rückgängig")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.leading, 14)
+        .padding(.trailing, undo == nil ? 14 : 8)
+        .padding(.vertical, undo == nil ? 12 : 6)
         .background(Theme.green, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isStaticText)
+        .accessibilityElement(children: undo == nil ? .combine : .contain)
     }
 }

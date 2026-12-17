@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import UIKit
 import UserNotifications
 
 /// Erkennt die Ankunft an einer Filiale und schickt eine Mitteilung,
@@ -7,6 +8,11 @@ import UserNotifications
 /// iOS weckt die App dafür auch, wenn sie geschlossen ist.
 final class LocationMonitor: NSObject, CLLocationManagerDelegate {
     static let shared = LocationMonitor()
+
+    /// Seit Build 21: läuft bei der Ankunft am Laden, bevor die offenen Artikel gezählt werden
+    /// (das Cockpit holt dort Einkaufswünsche aus Todoist). Der Einkauf selbst kennt Todoist nicht.
+    /// Bekommt den Laden-Namen; wird nach etwa 8 Sekunden nicht mehr abgewartet.
+    static var beforeCount: ((String) async -> Void)?
 
     private let manager = CLLocationManager()
     private let center = UNUserNotificationCenter.current()
@@ -88,6 +94,7 @@ final class LocationMonitor: NSObject, CLLocationManagerDelegate {
 
         let reminders = ReminderStore.shared
         guard reminders.isAuthorized else { return }
+        await runBeforeCount(store.shop)
         let count = await reminders.openItems(in: store.shop).count
         guard count > 0 else { return }
 
@@ -104,6 +111,25 @@ final class LocationMonitor: NSObject, CLLocationManagerDelegate {
         let request = UNNotificationRequest(identifier: store.id, content: content, trigger: trigger)
         try? await center.add(request)
         setLastNotified(store.shop, Date().addingTimeInterval(store.delay))
+    }
+
+    /// Führt `beforeCount` aus, höchstens etwa 8 Sekunden lang. iOS gibt der im Hintergrund geweckten
+    /// App nur wenig Zeit; eine Hintergrund-Aufgabe verlängert sie etwas.
+    private func runBeforeCount(_ shop: String) async {
+        guard let hook = Self.beforeCount else { return }
+        let token = await MainActor.run {
+            UIApplication.shared.beginBackgroundTask(withName: "Einkauf-Eingang", expirationHandler: nil)
+        }
+        // Was zuerst fertig ist (Abholen oder 8 Sekunden), beendet das Warten.
+        // Das Abholen darf danach im Hintergrund weiterlaufen, solange iOS die App lässt.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let once = ResumeOnce(continuation)
+            Task { await hook(shop); once.resume() }
+            Task { try? await Task.sleep(nanoseconds: 8_000_000_000); once.resume() }
+        }
+        await MainActor.run {
+            if token != .invalid { UIApplication.shared.endBackgroundTask(token) }
+        }
     }
 
     /// Wegfahren: Läuft gerade der Einkauf für diesen Laden, wird die Live-Aktivität beendet.
@@ -137,5 +163,23 @@ final class LocationMonitor: NSObject, CLLocationManagerDelegate {
         var all = UserDefaults.standard.dictionary(forKey: lastNotifiedKey) as? [String: Double] ?? [:]
         all[shop] = date.timeIntervalSince1970
         UserDefaults.standard.set(all, forKey: lastNotifiedKey)
+    }
+}
+
+/// Setzt eine Fortsetzung genau einmal fort, auch wenn zwei Aufgaben gleichzeitig fertig werden (seit Build 21).
+private final class ResumeOnce {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(_ continuation: CheckedContinuation<Void, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume() {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume()
     }
 }

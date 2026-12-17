@@ -126,6 +126,57 @@ final class ShoppingController: ObservableObject {
         return added
     }
 
+    /// Ergebnis von `importItems` (seit Build 21).
+    struct ImportOutcome {
+        /// Kennungen der neu angelegten Erinnerungen, je Artikelname (für „Rückgängig“).
+        var added: [(name: String, id: String)] = []
+        /// Artikel, die schon offen auf der Liste standen (nicht doppelt eingetragen).
+        var skipped: [String] = []
+        /// Artikel, die nicht eingetragen werden konnten.
+        var failed: [String] = []
+        /// Grund, wenn gar nichts ging (keine Liste, kein Zugriff).
+        var reason: String?
+    }
+
+    /// Seit Build 21: trägt fertig zerlegte Artikel in die Liste eines Ladens ein, ohne den gewählten
+    /// Laden zu wechseln. Steht ein Artikel schon offen auf der Liste, wird er übersprungen.
+    /// Der Einkauf kennt dabei weder Todoist noch das Cockpit.
+    func importItems(_ items: [(name: String, quantity: Int?)], to shop: String) async -> ImportOutcome {
+        var outcome = ImportOutcome()
+        guard store.isAuthorized else {
+            outcome.reason = "Kein Zugriff auf Erinnerungen"
+            outcome.failed = items.map { $0.name }
+            return outcome
+        }
+        guard store.list(named: shop) != nil else {
+            outcome.reason = "In Erinnerungen fehlt die Liste „\(shop)“"
+            outcome.failed = items.map { $0.name }
+            return outcome
+        }
+        var present = Set(await store.openItems(in: shop).map { ReminderStore.matchKey($0.title) })
+        for item in items {
+            let key = ReminderStore.matchKey(item.name)
+            if present.contains(key) {
+                outcome.skipped.append(item.name)
+                continue
+            }
+            if let id = store.addReturningID(name: item.name, quantity: item.quantity, to: shop) {
+                outcome.added.append((name: item.name, id: id))
+                present.insert(key)
+            } else {
+                outcome.failed.append(item.name)
+            }
+        }
+        if !outcome.added.isEmpty { await reload() }
+        return outcome
+    }
+
+    /// Seit Build 21: „Rückgängig“ nach dem Eintragen aus Todoist – entfernt genau diese Erinnerungen.
+    func removeImported(ids: [String]) async {
+        for id in ids { store.remove(id: id) }
+        await reload()
+    }
+
     /// Wird vom Knopf in der Live-Aktivität aufgerufen.
     func checkOff(id: String) async {
         store.setDone(true, id: id)

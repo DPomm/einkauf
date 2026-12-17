@@ -26,6 +26,8 @@ struct VonClaudeCard: View {
     let today: Date
     @State private var expanded = false
     @State private var detail: Detail?
+    /// Seit Build 21: alle Rückmeldungen der letzten 7 Tage, auch die schon gelesenen.
+    @State private var showingHistory = false
 
     private static let limit = 8
 
@@ -50,7 +52,9 @@ struct VonClaudeCard: View {
 
     private var card: some View {
         let questions = todoist.questions
-        let all = todoist.results
+        // Seit Build 21 nur Ungelesenes; eine geöffnete Rückmeldung verschwindet, der Verlauf bleibt erreichbar.
+        let all = todoist.unreadResults
+        let history = todoist.results
         let shown = expanded ? all : Array(all.prefix(Self.limit))
         let fresh = todoist.newResultCount + todoist.newQuestionCount
 
@@ -85,7 +89,7 @@ struct VonClaudeCard: View {
             if !all.isEmpty {
                 if !questions.isEmpty {
                     Divider().padding(.top, 6)
-                    subLabel("Erledigt", icon: "checkmark.circle", color: Theme.muted)
+                    subLabel("Erledigt · neu", icon: "checkmark.circle", color: Theme.muted)
                 }
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(shown) { result in
@@ -115,6 +119,31 @@ struct VonClaudeCard: View {
                 }
                 .padding(.top, questions.isEmpty ? 4 : 0)
             }
+            if !history.isEmpty {
+                if !questions.isEmpty || !all.isEmpty { Divider().padding(.top, 6) }
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    showingHistory = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 22, alignment: .leading)
+                        Text("Verlauf · 7 Tage · \(history.count)")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(Theme.ink)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(Theme.faded)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Verlauf der Rückmeldungen, \(history.count)")
+            }
             if let problem = todoist.resultsProblem {
                 Text(problemText(problem))
                     .font(.system(size: 12))
@@ -130,6 +159,9 @@ struct VonClaudeCard: View {
                 TaskDetailView(task: question.task, today: today, todoist: todoist, allowMove: false,
                                question: true)
             }
+        }
+        .sheet(isPresented: $showingHistory) {
+            ClaudeHistoryView(todoist: todoist, today: today)
         }
     }
 
@@ -211,5 +243,58 @@ private struct ClaudeRow: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
         .accessibilityHint(isNew ? "Neu. \(hint) öffnen" : "\(hint) öffnen")
+    }
+}
+
+/// Seit Build 21: Verlauf aller Rückmeldungen der letzten 7 Tage (auch gelesene), neueste oben.
+/// Mit „Abschließen“ in der Aufgabenansicht verschwindet eine Rückmeldung auch hier.
+struct ClaudeHistoryView: View {
+    @ObservedObject var todoist: TodoistModel
+    let today: Date
+    @Environment(\.dismiss) private var dismiss
+    @State private var detail: ClaudeResult?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if todoist.results.isEmpty {
+                        Text("In den letzten 7 Tagen keine Rückmeldungen.")
+                            .font(.system(size: 15))
+                            .foregroundStyle(Theme.muted)
+                            .padding(.top, 8)
+                    }
+                    ForEach(todoist.results) { result in
+                        ClaudeRow(title: result.task.title,
+                                  comment: result.lastComment.map(ClaudeText.line),
+                                  when: claudeWhen(result.completed),
+                                  project: result.task.project,
+                                  isNew: todoist.isNew(result),
+                                  hint: "Rückmeldung") {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            todoist.markSeen(result)
+                            detail = result
+                        }
+                        Divider()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            .background(Theme.background)
+            .navigationTitle("Verlauf · Von Claude")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Fertig") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+            .sheet(item: $detail) { result in
+                TaskDetailView(task: result.task, today: today, todoist: todoist, allowMove: false, result: result)
+            }
+        }
+        .tint(Theme.ink)
+        .preferredColorScheme(.light)
     }
 }

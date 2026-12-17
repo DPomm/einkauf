@@ -24,6 +24,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        // Seit Build 21: Am Laden zuerst Einkaufswünsche aus Todoist holen, dann die Artikel zählen.
+        LocationMonitor.beforeCount = { _ in
+            await EinkaufEingang.shared.run(silent: true)
+        }
         LocationMonitor.shared.start()
         return true
     }

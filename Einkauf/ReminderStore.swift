@@ -105,6 +105,46 @@ final class ReminderStore {
         }
     }
 
+    /// Seit Build 21: wie `add`, gibt aber die Kennung der neuen Erinnerung zurück (für „Rückgängig“).
+    func addReturningID(name: String, quantity: Int?, to shop: String) -> String? {
+        guard let list = list(named: shop) else { return nil }
+        let reminder = EKReminder(eventStore: eventStore)
+        reminder.calendar = list
+        reminder.title = ItemText.title(name: name, quantity: quantity)
+        do {
+            try eventStore.save(reminder, commit: true)
+            return reminder.calendarItemIdentifier
+        } catch {
+            print("Anlegen fehlgeschlagen: \(error)")
+            return nil
+        }
+    }
+
+    /// Seit Build 21: löscht eine Erinnerung (nur für „Rückgängig“ nach dem Eintragen aus Todoist).
+    @discardableResult
+    func remove(id: String) -> Bool {
+        guard let reminder = eventStore.calendarItem(withIdentifier: id) as? EKReminder else { return false }
+        do {
+            try eventStore.remove(reminder, commit: true)
+            return true
+        } catch {
+            print("Löschen fehlgeschlagen: \(error)")
+            return false
+        }
+    }
+
+    /// Seit Build 21: Vergleichsschlüssel eines Artikels – ohne Menge, ohne Klammer-Zusatz am Ende,
+    /// Groß/Klein egal. „2 × Schinken (für 8 Personen)“ und „schinken“ sind derselbe Artikel.
+    static func matchKey(_ name: String) -> String {
+        var text = ItemText.parse(name).name
+        if text.hasSuffix(")"), let open = text.lastIndex(of: "("), open > text.startIndex {
+            text = String(text[..<open])
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+    }
+
     func setDone(_ done: Bool, id: String) {
         guard let reminder = eventStore.calendarItem(withIdentifier: id) as? EKReminder else { return }
         reminder.isCompleted = done

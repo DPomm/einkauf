@@ -91,8 +91,39 @@ def sunrise(path):
     surf.write_to_png(path)
 
 
+def hexrgb(h):
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def liste_gelingt(path):
+    """E: „Liste, die gelingt“ – Sonne vor dem Blatt (Daniel, 17.12.2026). App-Symbol seit Build 21.
+    Vorlage 100 × 100 aus der Roadmap, hier mal 10,24. Ecken rundet iOS selbst, keine Transparenz."""
+    surf, c = surface()
+    k = S / 100
+    c.scale(k, k)
+    c.set_source_rgb(*hexrgb("FFF3D6")); c.paint()
+    # Blatt mit Rand
+    rrect(c, 18, 22, 54, 62, 9)
+    c.set_source_rgb(*hexrgb("FFFFFF")); c.fill_preserve()
+    c.set_source_rgb(*hexrgb("E6DAB8")); c.set_line_width(2); c.stroke()
+    # Zwei Zeilen
+    c.set_line_cap(cairo.LINE_CAP_ROUND)
+    c.set_source_rgb(*hexrgb("C9BFA6")); c.set_line_width(5)
+    c.move_to(28, 36); c.line_to(58, 36); c.stroke()
+    c.move_to(28, 48); c.line_to(50, 48); c.stroke()
+    # Sonne vor dem Blatt
+    c.set_source_rgb(*hexrgb("F7C766"))
+    c.arc(76, 31, 12, 0, 2 * math.pi); c.fill()
+    # Haken
+    c.set_line_join(cairo.LINE_JOIN_ROUND)
+    c.set_source_rgb(*GREEN); c.set_line_width(10)
+    c.move_to(26, 64); c.line_to(40, 77); c.line_to(82, 36); c.stroke()
+    surf.write_to_png(path)
+
+
 if __name__ == "__main__":
     out = sys.argv[1]
+    liste_gelingt(f"{out}/E-Liste-gelingt.png")
     gauge(f"{out}/A-Instrument.png")
     tiles(f"{out}/B-Kacheln.png")
     sunrise(f"{out}/C-Tagesbogen.png")

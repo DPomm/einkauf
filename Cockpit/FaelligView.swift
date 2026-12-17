@@ -22,6 +22,8 @@ struct FaelligCard: View {
     @ObservedObject var todoist: TodoistModel
     let today: Date
     var openSettings: () -> Void
+    /// Seit Build 21: @einkauf-Aufgaben, die nicht übertragen werden konnten, stehen oben in der Karte.
+    @ObservedObject private var eingang = EinkaufEingang.shared
     @State private var expanded = false
     @State private var claudeExpanded = false
     @State private var detail: DetailItem?
@@ -62,6 +64,17 @@ struct FaelligCard: View {
                     .padding(.top, 6)
                     .transition(.opacity)
             }
+            if todoist.hasToken && !eingang.problems.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(eingang.problems) { problem in
+                        EinkaufProblemRow(problem: problem) { shop in
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            Task { await eingang.assign(problem, shop: shop) }
+                        }
+                    }
+                }
+                .padding(.top, 8)
+            }
             if !todoist.hasToken {
                 Text("Todoist ist noch nicht verbunden.")
                     .font(.system(size: 15))
@@ -92,6 +105,7 @@ struct FaelligCard: View {
                                 today: today,
                                 done: todoist.done.contains(task.id),
                                 movedTo: todoist.moved[task.id]?.day,
+                                comments: task.noteCount,
                                 toggle: { toggle(task) },
                                 undoMove: { undoMove(task) },
                                 open: { detail = DetailItem(task: task, forClaude: false) })
@@ -111,7 +125,7 @@ struct FaelligCard: View {
                 }
                 .padding(.top, 4)
             }
-            if todoist.hasToken && todoist.loaded && !todoist.claudeTasks.isEmpty {
+            if todoist.hasToken && todoist.loaded && !todoist.claudeQueue(today: today).isEmpty {
                 claudeSection
             }
             if todoist.hasToken, let problem = todoist.problem {
@@ -122,7 +136,8 @@ struct FaelligCard: View {
             }
         }
         .sheet(item: $detail) { item in
-            TaskDetailView(task: item.task, today: today, todoist: todoist, allowMove: !item.forClaude,
+            // Seit Build 21: Verschieben auch in der Liste „Für Claude“.
+            TaskDetailView(task: item.task, today: today, todoist: todoist, allowMove: true,
                            question: item.question)
         }
         .sheet(isPresented: $adding) {
@@ -133,9 +148,11 @@ struct FaelligCard: View {
 
     /// „Für Claude · N“: eingeklappt eine Zeile, aufgeklappt die Aufgaben (neueste oben).
     private var claudeSection: some View {
-        let list = todoist.claudeTasks
+        // Seit Build 21 ohne Dauerbrenner: keine wiederkehrenden, keine mit Datum nach morgen.
+        let list = todoist.claudeQueue(today: today)
+        let listed = Set(list.map { $0.id })
         let open = list.filter { !todoist.done.contains($0.id) }.count
-        let asking = todoist.questions.count
+        let asking = todoist.questions.filter { listed.contains($0.id) }.count
         return VStack(alignment: .leading, spacing: 0) {
             Divider().padding(.top, 6)
             Button {
@@ -171,6 +188,7 @@ struct FaelligCard: View {
                     TaskRow(task: task,
                             today: today,
                             done: todoist.done.contains(task.id),
+                            comments: task.noteCount,
                             subtitle: question.map(questionSubtitle) ?? claudeSubtitle(task),
                             accent: question != nil,
                             toggle: { toggle(task) },
@@ -284,6 +302,8 @@ struct TaskRow: View {
     let today: Date
     let done: Bool
     var movedTo: Date? = nil
+    /// Seit Build 21: Zahl der Kommentare (rechts klein mit Sprechblase), nil oder 0 = nichts.
+    var comments: Int? = nil
     /// Eigene zweite Zeile (Liste „Für Claude“); sonst „gestern“ / Uhrzeit wie bei „Fällig“.
     var subtitle: String? = nil
     /// Seit Build 17: zweite Zeile grün mit Sprechblase (Rückfrage von Claude).
@@ -376,12 +396,27 @@ struct TaskRow: View {
                         .foregroundStyle(Theme.green)
                         .buttonStyle(.plain)
                         .frame(minHeight: 44)
-                } else if !task.project.isEmpty {
-                    Text(task.project)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                        .frame(maxWidth: 110, alignment: .trailing)
+                } else if !task.project.isEmpty || (comments ?? 0) > 0 {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if !task.project.isEmpty {
+                            Text(task.project)
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
+                        if let count = comments, count > 0 {
+                            HStack(spacing: 3) {
+                                Image(systemName: "bubble.left")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("\(count)")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(Theme.muted)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(count == 1 ? "1 Kommentar" : "\(count) Kommentare")
+                        }
+                    }
+                    .frame(maxWidth: 110, alignment: .trailing)
                 }
             }
             .padding(.vertical, 6)
@@ -843,19 +878,33 @@ struct TaskDetailView: View {
                         }
                     }
                 }
-                if result == nil {
+                // Seit Build 21: „Abschließen“ bei allem, was mit Claude zu tun hat (Rückfrage, Von Claude,
+                // Für Claude): hakt ab (falls noch offen), merkt „von Daniel abgeschlossen“ und blendet die
+                // Aufgabe überall aus, auch unter „Von Claude“. Sonst wie bisher „Erledigt“.
                 Section {
                     Button {
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
-                        Task { await todoist.complete(task) }
+                        if let result {
+                            todoist.finish(result)
+                        } else if isWithClaude || question {
+                            Task { await todoist.finish(task) }
+                        } else {
+                            Task { await todoist.complete(task) }
+                        }
                         dismiss()
                     } label: {
-                        Label("Erledigt", systemImage: "checkmark.circle")
+                        Label(result != nil || isWithClaude || question ? "Abschließen" : "Erledigt",
+                              systemImage: "checkmark.circle")
                             .fontWeight(.bold)
                             .foregroundStyle(Theme.green)
                     }
                     .disabled(sending)
-                }
+                } footer: {
+                    if result != nil {
+                        Text("Die Aufgabe ist schon erledigt. Abschließen nimmt sie aus „Von Claude“ und dem Verlauf.")
+                    } else if isWithClaude || question {
+                        Text("Hakt die Aufgabe in Todoist ab. Sie erscheint danach nirgends mehr, auch nicht unter „Von Claude“.")
+                    }
                 }
             }
             .navigationTitle(result != nil ? "Von Claude" : (question ? "Rückfrage" : "Aufgabe"))
@@ -1400,5 +1449,90 @@ struct NewTaskDatePicker: View {
         }
         .navigationTitle("Datum wählen")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// Seit Build 21: eine @einkauf-Aufgabe, die nicht (ganz) in die Einkaufsliste übertragen wurde.
+/// Hell orange oben in der Karte „Fällig“; bei unbekanntem oder zurückgenommenem Laden mit Laden-Chips.
+struct EinkaufProblemRow: View {
+    let problem: EinkaufEingang.Problem
+    var choose: (String) -> Void
+
+    private static let fill = Color(red: 0xFF / 255, green: 0xF7 / 255, blue: 0xEC / 255)
+    private static let border = Color(red: 0xE7 / 255, green: 0xC9 / 255, blue: 0xA6 / 255)
+    private static let text = Color(red: 0x8A / 255, green: 0x4B / 255, blue: 0x08 / 255)
+
+    private var heading: String {
+        switch problem.kind {
+        case .unknownShop: return "Einkauf · Laden unbekannt"
+        case .failed: return "Einkauf · nicht eingetragen"
+        case .undone: return "Einkauf · zurückgenommen"
+        }
+    }
+
+    private var detail: String? {
+        switch problem.kind {
+        case .unknownShop(let raw):
+            return raw.isEmpty ? "In welche Liste?" : "„\(raw)“ kennt das Cockpit nicht. In welche Liste?"
+        case .failed(let reason, let done, let total):
+            let part = total > 0 && done > 0 ? " \(done) von \(total) eingetragen." : ""
+            return reason + "." + part + " Nächster Versuch beim nächsten Laden."
+        case .undone:
+            return "Wird nicht von selbst eingetragen. Erneut eintragen in:"
+        }
+    }
+
+    private var showsChips: Bool {
+        switch problem.kind {
+        case .unknownShop, .undone: return true
+        case .failed: return false
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "cart")
+                    .font(.system(size: 12, weight: .semibold))
+                Text(heading)
+                    .font(.system(size: 13, weight: .bold))
+            }
+            .foregroundStyle(Self.text)
+            Text(problem.task.title)
+                .font(.system(size: 15))
+                .foregroundStyle(Theme.ink)
+                .lineLimit(3)
+            if let detail {
+                Text(detail)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.muted)
+            }
+            if showsChips {
+                HStack(spacing: 6) {
+                    ForEach(ReminderStore.shopNames, id: \.self) { shop in
+                        Button {
+                            choose(shop)
+                        } label: {
+                            Text(shop)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 44)
+                                .background(Color.white, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("In die Liste \(shop) eintragen")
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Self.fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Self.border, lineWidth: 1))
     }
 }

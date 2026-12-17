@@ -55,6 +55,8 @@ struct HeuteView: View {
             await controller.reload()
             await calendar.reload()
             await todoist.reload()
+            // Seit Build 21: Einkaufswünsche aus Todoist (@einkauf) übertragen.
+            await EinkaufEingang.shared.run(silent: false)
         }
         .sheet(isPresented: $showingSettings) {
             SettingsView(calendar: calendar, todoist: todoist)

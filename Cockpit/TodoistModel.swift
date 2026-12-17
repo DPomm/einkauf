@@ -275,7 +275,9 @@ struct TodoistClient {
     let token: String
     private static let base = "https://api.todoist.com/api/v1"
     /// Diese Etiketten erscheinen nicht unter „Fällig“.
-    static let hiddenLabels: Set<String> = ["anstehend", "für-claude"]
+    /// Seit Build 21 auch „einkauf“: Diese Aufgaben überträgt das Cockpit in die Einkaufslisten;
+    /// was nicht klappt, zeigt „Fällig“ als eigene Problemzeile (EinkaufEingang).
+    static let hiddenLabels: Set<String> = ["anstehend", "für-claude", "einkauf"]
 
     private struct Page<T: Decodable>: Decodable {
         let results: [T]
@@ -444,6 +446,21 @@ struct TodoistClient {
     }
 
     static let claudeLabel = "für-claude"
+
+    /// Seit Build 21: Einkaufswünsche anderer Claudes („Rewe: Brot, Milch“).
+    static let einkaufLabel = "einkauf"
+
+    static func has(_ label: String, in labels: [String]) -> Bool {
+        labels.contains { normalized($0) == normalized(label) }
+    }
+
+    /// Seit Build 21: alle offenen Aufgaben mit einem Etikett, gleich welches Projekt und Datum.
+    /// Die Etiketten werden zusätzlich hier geprüft.
+    func openTasks(label: String) async throws -> [DueTask] {
+        let dtos: [TaskDTO] = try await all("/tasks", query: "label=" + Self.encode(label) + "&limit=200")
+        return dtos.compactMap { Self.makeTask($0, names: [:], allowUndated: true) }
+            .filter { Self.has(label, in: $0.labels) }
+    }
 
     static func isForClaude(_ labels: [String]) -> Bool {
         labels.contains { normalized($0) == normalized(claudeLabel) }
@@ -1134,6 +1151,39 @@ final class TodoistModel: ObservableObject {
         if let failure { throw failure }
     }
 
+    // MARK: Aufträge sauber abschließen (Build 21)
+
+    /// Liste „Für Claude“ ohne Dauerbrenner: keine wiederkehrenden Aufgaben, keine mit Datum nach morgen.
+    /// Die übrigen bleiben in Todoist, belasten die Liste aber nicht.
+    func claudeQueue(today: Date) -> [DueTask] {
+        let calendar = Calendar.current
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today
+        return claudeTasks.filter { task in
+            if task.recurring { return false }
+            if task.isUndated { return true }
+            return task.day <= tomorrow
+        }
+    }
+
+    /// Rückmeldungen, die auf diesem iPhone noch nicht geöffnet wurden (Karte „Von Claude“).
+    var unreadResults: [ClaudeResult] { results.filter { !seen.contains($0.seenKey) } }
+
+    /// „Abschließen“ einer Rückmeldung aus „Von Claude“: Die Aufgabe ist in Todoist schon erledigt;
+    /// sie gilt jetzt als von Daniel abgeschlossen und erscheint nirgends mehr (auch nicht im Verlauf).
+    func finish(_ result: ClaudeResult) {
+        rememberSelfDone(result.id, true)
+        markSeen(result)
+        results.removeAll { $0.id == result.id }
+        saveCache(date: updated ?? Date())
+    }
+
+    /// „Abschließen“ einer offenen Aufgabe (Rückfrage, Für Claude): in Todoist abhaken und als
+    /// von Daniel abgeschlossen merken, damit sie nicht als Rückmeldung von Claude wieder auftaucht.
+    func finish(_ task: DueTask) async {
+        await complete(task)
+        if done.contains(task.id) { rememberSelfDone(task.id, true) }
+    }
+
     /// Überfällige zuerst (älteste oben), dann heute: mit Uhrzeit nach Uhrzeit, dann nach Priorität.
     func sorted(today: Date) -> [DueTask] {
         tasks.sorted { a, b in
@@ -1234,8 +1284,14 @@ final class TodoistModel: ObservableObject {
             return "Verschieben hat nicht geklappt. " + ((error as? TodoistError)?.text ?? "")
         }
         let today = calendar.startOfDay(for: Date())
-        let after = task.moved(day: start, time: moment, raw: raw)
+        var after = task.moved(day: start, time: moment, raw: raw)
+        after.noteCount = task.noteCount
         if let index = tasks.firstIndex(where: { $0.id == task.id }) { tasks[index] = after }
+        // Seit Build 21: Verschieben auch in der Liste „Für Claude“.
+        if let index = claudeTasks.firstIndex(where: { $0.id == task.id }) {
+            claudeTasks[index] = after
+            saveCache(date: updated ?? Date())
+        }
         if start > today {
             moved[task.id] = (before: moved[task.id]?.before ?? task, day: start)
         } else {
