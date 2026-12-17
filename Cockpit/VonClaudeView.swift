@@ -77,6 +77,7 @@ struct VonClaudeCard: View {
                                   comment: question.thread.lastText.map(ClaudeText.line),
                                   when: question.thread.lastPosted.map(claudeWhen),
                                   project: question.task.project,
+                                  comments: question.thread.count,
                                   isNew: todoist.isNew(question),
                                   hint: "Rückfrage von Claude") {
                             UISelectionFeedbackGenerator().selectionChanged()
@@ -97,6 +98,7 @@ struct VonClaudeCard: View {
                                   comment: result.lastComment.map(ClaudeText.line),
                                   when: claudeWhen(result.completed),
                                   project: result.task.project,
+                                  comments: result.commentCount,
                                   isNew: todoist.isNew(result),
                                   hint: "Rückmeldung") {
                             UISelectionFeedbackGenerator().selectionChanged()
@@ -192,6 +194,8 @@ private struct ClaudeRow: View {
     let comment: String?
     let when: String?
     let project: String
+    /// Seit Build 21: Zahl der Kommentare (kleine Sprechblase), 0 = nichts.
+    var comments: Int = 0
     let isNew: Bool
     let hint: String
     var open: () -> Void
@@ -233,6 +237,16 @@ private struct ClaudeRow: View {
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                     }
+                    if comments > 0 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "bubble.left")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("\(comments)")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.muted)
+                        .accessibilityLabel(comments == 1 ? "1 Kommentar" : "\(comments) Kommentare")
+                    }
                 }
                 .frame(maxWidth: 110, alignment: .trailing)
             }
@@ -269,6 +283,7 @@ struct ClaudeHistoryView: View {
                                   comment: result.lastComment.map(ClaudeText.line),
                                   when: claudeWhen(result.completed),
                                   project: result.task.project,
+                                  comments: result.commentCount,
                                   isNew: todoist.isNew(result),
                                   hint: "Rückmeldung") {
                             UISelectionFeedbackGenerator().selectionChanged()

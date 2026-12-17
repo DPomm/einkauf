@@ -137,7 +137,8 @@ struct FaelligCard: View {
         }
         .sheet(item: $detail) { item in
             // Seit Build 21: Verschieben auch in der Liste „Für Claude“.
-            TaskDetailView(task: item.task, today: today, todoist: todoist, allowMove: true,
+            // Bei Rückfragen bleibt es aus.
+            TaskDetailView(task: item.task, today: today, todoist: todoist, allowMove: !item.question,
                            question: item.question)
         }
         .sheet(isPresented: $adding) {
